@@ -1,29 +1,36 @@
-import { addWslEnvKeys } from '../../shared/wsl-env'
-import type { TuiAgent } from '../../shared/tui-agent'
+import { addWslEnvKeys } from '#shared/shell/wsl/wsl-env'
+import type { TuiAgent } from '#shared/agent-launch/catalog/tui-agent'
 import { randomUUID, createHash } from 'node:crypto'
-import { agentHookServer } from '../agent-hooks/server'
-import { tokenizeStartupCommand } from '../../shared/tui-agent-startup-shell'
-import { isOpenCodeRunCommand } from '../../shared/opencode-headless-command'
+import { agentHookServer } from '../agent-hooks/server/agent-hook-server'
+import {
+  tokenizeStartupCommand,
+  type AgentStartupShell
+} from '#shared/agent-launch/startup/tui-agent-startup-shell'
+import { isOpenCodeRunCommand } from '#shared/agent-status/process/opencode-headless-command'
 import {
   OPENCODE_STARTUP_PROMPT_SHA256_ENV,
   OPENCODE_STARTUP_PROMPT_NONCE_ENV,
   OPENCODE_STARTUP_PROMPT_ENDPOINT_ENV,
   OPENCODE_STARTUP_PROMPT_BODY_ENV,
-  OPENCODE_STARTUP_PROMPT_SHELL_ENV
-} from '../../shared/opencode-startup-prompt'
+  OPENCODE_STARTUP_PROMPT_SHELL_ENV,
+  OPENCODE_STARTUP_EFFORT_ENV
+} from '#shared/agent-launch/startup/opencode-startup-prompt'
 
 const intentKeys = [
   OPENCODE_STARTUP_PROMPT_SHA256_ENV,
   OPENCODE_STARTUP_PROMPT_NONCE_ENV,
   OPENCODE_STARTUP_PROMPT_ENDPOINT_ENV,
   OPENCODE_STARTUP_PROMPT_BODY_ENV,
-  OPENCODE_STARTUP_PROMPT_SHELL_ENV
+  OPENCODE_STARTUP_PROMPT_SHELL_ENV,
+  OPENCODE_STARTUP_EFFORT_ENV
 ]
 
-import { deleteRequestedEnvKeys } from '../ipc/pty/host-env/path'
-import { probeOpenCodeLaunchCapabilities } from './opencode-launch-capabilities'
-import { reserveOpenCodeStartupPrompt } from './opencode-startup-prompt-owner'
-import { installOpenCodeStartupPromptForLaunch } from './opencode-startup-prompt-installer'
+import { deleteRequestedEnvKeys } from '../pty/host-env/path'
+import { probeOpenCodeLaunchCapabilities } from './model-launch/opencode-launch-capabilities'
+import { reserveOpenCodeStartupPrompt } from './startup-prompts/opencode-startup-prompt-owner'
+import { installOpenCodeStartupPromptForLaunch } from './startup-prompts/opencode-startup-prompt-installer'
+import { needsOpenCodePrivateServer, withOpenCodeStandaloneServer } from './opencode-private-server'
+import { applyOpenCodeRootModelOverlay } from './model-launch/opencode-root-model-launch'
 
 export async function prepareOpenCodePtyLaunch(options: {
   command: string | undefined
@@ -34,12 +41,14 @@ export async function prepareOpenCodePtyLaunch(options: {
   connectionId?: string | null
   isFreshLaunch: boolean
   wsl?: { distro?: string }
+  shell?: AgentStartupShell
 }): Promise<{ env: Record<string, string> | undefined; command: string | undefined }> {
   let command = options.command
   const env = options.env ? { ...options.env } : undefined
   const requestedPrompt = env?.[OPENCODE_STARTUP_PROMPT_SHA256_ENV]
   const body = env?.[OPENCODE_STARTUP_PROMPT_BODY_ENV]
   const shell = env?.[OPENCODE_STARTUP_PROMPT_SHELL_ENV]
+  const effort = env?.[OPENCODE_STARTUP_EFFORT_ENV]
   if (env) {
     delete env.ORCA_OPENCODE_PLUGIN_API
     for (const key of intentKeys) {
@@ -130,6 +139,24 @@ export async function prepareOpenCodePtyLaunch(options: {
           }
         }
       }
+    }
+  }
+  if (capabilities.pluginApi === 'v2' && options.shell && !options.wsl && command) {
+    command = await applyOpenCodeRootModelOverlay({
+      command,
+      shell: options.shell,
+      version: capabilities.version,
+      launchEnv,
+      probeEnv,
+      envToDelete: options.envToDelete,
+      cwd: options.cwd,
+      promptBody: body,
+      effort
+    })
+    // Only launches that would start the shared service may claim its port.
+    const standalone = withOpenCodeStandaloneServer(command, options.shell)
+    if (standalone !== command && needsOpenCodePrivateServer(probeEnv)) {
+      command = standalone
     }
   }
   if (options.wsl) {

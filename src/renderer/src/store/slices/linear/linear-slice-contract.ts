@@ -1,5 +1,5 @@
-import type { StateCreator } from 'zustand'
-import type { AppState } from '../../types'
+import type { LinearIssueRead } from './linear-issue-read-lifecycle'
+import type { LinearReadScope } from './linear-slice-scope'
 import type { LinearIssue } from '../../../../../shared/linear/issue-types'
 import type {
   LinearCustomViewModel,
@@ -14,30 +14,39 @@ import type {
   LinearViewer,
   LinearWorkspaceSelection
 } from '../../../../../shared/linear/workspace-types'
-import type { CacheEntry } from '../../github/cache-model'
-import type { TaskSourceContext } from '../../../../../shared/task-source-context'
+import type { CacheEntry } from '../../github/cache/cache-model'
+import type { TaskSourceContext } from '../../../../../shared/work-items/task-source-context'
 import type { LinearIssueAttributeFilter } from '../../../../../shared/linear/issue-attribute-filter'
 
 export type LinearIssueListReadArgs = {
   kind: 'list'
   filter?: 'assigned' | 'created' | 'all' | 'completed'
   limit?: number
+  teamIds?: string[]
   attributeFilter?: LinearIssueAttributeFilter | null
 }
 
 export type LinearIssueReadArgs =
-  | { kind: 'search'; query: string; limit?: number }
+  | { kind: 'search'; query: string; limit?: number; teamIds?: string[] }
   | LinearIssueListReadArgs
 
 export type LinearFetchOptions = {
+  scope?: LinearReadScope
+  seed?: LinearIssue
   force?: boolean
   sourceContext?: TaskSourceContext | null
   workspaceId?: LinearWorkspaceSelection | null
+  // Issue reads only: reject on an undecryptable credential instead of resolving null.
+  rejectCredentialError?: boolean
 }
-export type LinearPatchOptions = { sourceContext?: TaskSourceContext | null }
+type LinearPatchOptions = {
+  sourceContext?: TaskSourceContext | null
+  scope?: LinearReadScope
+}
 
 export type LinearSlice = {
   linearStatus: LinearConnectionStatus
+  linearStatusObserved: boolean
   linearStatusChecked: boolean
   linearStatusContextKey: string | null
   linearIssueCache: Record<string, CacheEntry<LinearIssue>>
@@ -69,12 +78,12 @@ export type LinearSlice = {
     id: string,
     workspaceId?: string | null,
     options?: LinearFetchOptions
-  ) => Promise<LinearIssue | null>
+  ) => LinearIssueRead<LinearIssue | null>
   refreshLinearIssue: (
     id: string,
     workspaceId?: string | null,
     options?: LinearFetchOptions
-  ) => Promise<LinearIssue | null>
+  ) => LinearIssueRead<LinearIssue | null>
   getCachedLinearIssues: (
     args: LinearIssueReadArgs,
     options?: Pick<LinearFetchOptions, 'sourceContext' | 'workspaceId'>
@@ -83,17 +92,18 @@ export type LinearSlice = {
   searchLinearIssues: (
     query: string,
     limit?: number,
-    options?: LinearFetchOptions
-  ) => Promise<LinearIssue[]>
+    options?: LinearFetchOptions & { teamIds?: string[] }
+  ) => LinearIssueRead<LinearIssue[]>
   listLinearIssues: (
     args: LinearIssueListReadArgs,
     options?: LinearFetchOptions
-  ) => Promise<LinearCollectionResult<LinearIssue>>
-  linearListInvalidationToken: { scope: string; version: number }
-  invalidateLinearIssueLists: (options?: Pick<LinearFetchOptions, 'sourceContext'>) => void
+  ) => LinearIssueRead<LinearCollectionResult<LinearIssue>>
+  invalidateLinearIssueLists: (
+    options?: Pick<LinearFetchOptions, 'sourceContext' | 'scope'>
+  ) => void
   getCachedLinearTeams: (
     workspaceId?: LinearWorkspaceSelection | null,
-    options?: Pick<LinearFetchOptions, 'sourceContext'>
+    options?: Pick<LinearFetchOptions, 'sourceContext' | 'scope'>
   ) => LinearTeam[] | null
   listLinearTeams: (
     workspaceId?: LinearWorkspaceSelection | null,
@@ -103,7 +113,7 @@ export type LinearSlice = {
     query?: string,
     limit?: number,
     workspaceId?: LinearWorkspaceSelection | null,
-    options?: Pick<LinearFetchOptions, 'sourceContext'>
+    options?: Pick<LinearFetchOptions, 'sourceContext' | 'scope'>
   ) => LinearCollectionResult<LinearProjectSummary> | null
   listLinearProjects: (
     query?: string,
@@ -121,12 +131,12 @@ export type LinearSlice = {
     workspaceId: string,
     limit?: number,
     options?: LinearFetchOptions
-  ) => Promise<LinearCollectionResult<LinearIssue>>
+  ) => LinearIssueRead<LinearCollectionResult<LinearIssue>>
   getCachedLinearCustomViews: (
     model: LinearCustomViewModel,
     limit?: number,
     workspaceId?: LinearWorkspaceSelection | null,
-    options?: Pick<LinearFetchOptions, 'sourceContext'>
+    options?: Pick<LinearFetchOptions, 'sourceContext' | 'scope'>
   ) => LinearCollectionResult<LinearCustomViewSummary> | null
   listLinearCustomViews: (
     model: LinearCustomViewModel,
@@ -145,7 +155,7 @@ export type LinearSlice = {
     workspaceId: string,
     limit?: number,
     options?: LinearFetchOptions
-  ) => Promise<LinearCollectionResult<LinearIssue>>
+  ) => LinearIssueRead<LinearCollectionResult<LinearIssue>>
   listLinearCustomViewProjects: (
     viewId: string,
     workspaceId: string,
@@ -158,7 +168,3 @@ export type LinearSlice = {
     options?: LinearPatchOptions
   ) => void
 }
-
-export type LinearSliceStateCreator = StateCreator<AppState, [], [], LinearSlice>
-export type LinearSliceSet = Parameters<LinearSliceStateCreator>[0]
-export type LinearSliceGet = Parameters<LinearSliceStateCreator>[1]

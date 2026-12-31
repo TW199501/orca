@@ -1,13 +1,12 @@
 import type {
   GitHubProjectField,
   GitHubProjectFieldValue,
+  GitHubProjectLinkedPullRequests,
   GitHubProjectIteration,
   GitHubProjectLabel,
   GitHubProjectSingleSelectOption,
   GitHubProjectUser
-} from '../../../shared/github/project-types'
-
-// ─── Normalizers ───────────────────────────────────────────────────────
+} from '#shared/github/projects/project-types'
 
 export type RawProjectV2Field = {
   __typename?: string
@@ -68,6 +67,8 @@ export function normalizeField(
         })
       }
     }
+    // GitHub lists completed iterations newest first, and consumers read array order as time order.
+    iterations.sort((a, b) => a.startDate.localeCompare(b.startDate))
     return { kind: 'iteration', id: raw.id, name: raw.name, dataType: 'ITERATION', iterations }
   }
   return { kind: 'field', id: raw.id, name: raw.name, dataType }
@@ -114,7 +115,20 @@ export type RawFieldValue = {
   date?: string
   labels?: { nodes?: RawLabel[] }
   users?: { nodes?: RawUser[] }
+  issueFieldValue?: RawFieldValue | null
+  pullRequests?: {
+    totalCount?: number
+    nodes?: ({ number?: number; title?: string; url?: string } | null)[]
+  }
 }
+
+// Query aliases give issue field values the same raw keys as their project field counterparts.
+const projectTypenameByIssueFieldTypename = new Map([
+  ['IssueFieldDateValue', 'ProjectV2ItemFieldDateValue'],
+  ['IssueFieldTextValue', 'ProjectV2ItemFieldTextValue'],
+  ['IssueFieldNumberValue', 'ProjectV2ItemFieldNumberValue'],
+  ['IssueFieldSingleSelectValue', 'ProjectV2ItemFieldSingleSelectValue']
+])
 
 export function normalizeFieldValue(
   raw: RawFieldValue | null | undefined
@@ -124,6 +138,14 @@ export function normalizeFieldValue(
   }
   const fieldId = raw.field.id
   switch (raw.__typename) {
+    case 'ProjectV2ItemIssueFieldValue': {
+      const typename = projectTypenameByIssueFieldTypename.get(
+        raw.issueFieldValue?.__typename ?? ''
+      )
+      return raw.issueFieldValue && typename
+        ? normalizeFieldValue({ ...raw.issueFieldValue, __typename: typename, field: raw.field })
+        : null
+    }
     case 'ProjectV2ItemFieldSingleSelectValue':
       if (typeof raw.optionId !== 'string') {
         return null
@@ -176,7 +198,28 @@ export function normalizeFieldValue(
     }
     case undefined:
     default:
-      // Unknown __typename → forward-compat: drop silently, don't classify as drift (see design §Error Handling).
+      // Ignore future field types rather than treating compatible schema additions as drift.
       return null
+  }
+}
+
+export function normalizeLinkedPullRequests(raw: RawFieldValue): GitHubProjectLinkedPullRequests {
+  const pullRequests = (raw.pullRequests?.nodes ?? []).flatMap((node) =>
+    !node || typeof node.number !== 'number'
+      ? []
+      : [
+          {
+            number: node.number,
+            title: typeof node.title === 'string' ? node.title : '',
+            url: typeof node.url === 'string' ? node.url : ''
+          }
+        ]
+  )
+  return {
+    pullRequests,
+    totalCount:
+      typeof raw.pullRequests?.totalCount === 'number'
+        ? raw.pullRequests.totalCount
+        : pullRequests.length
   }
 }

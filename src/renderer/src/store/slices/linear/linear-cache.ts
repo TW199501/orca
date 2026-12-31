@@ -1,4 +1,6 @@
-import type { CacheEntry } from '../../github/cache-model'
+import type { LinearIssueData } from './linear-issue-read'
+import { isIntegrationCredentialDecryptionError } from '../../../../../shared/secure-storage/integration-credential-errors'
+import type { CacheEntry } from '../../github/cache/cache-model'
 import type { LinearIssue } from '../../../../../shared/linear/issue-types'
 import type {
   LinearCollectionResult,
@@ -9,10 +11,10 @@ import type {
 } from '../../../../../shared/linear/workspace-types'
 import type { LinearIssueAttributeFilter } from '../../../../../shared/linear/issue-attribute-filter'
 import { linearIssueAttributeFilterSignature } from '../../../../../shared/linear/issue-attribute-filter'
+import { errorMessage } from '../../../../../shared/errors/error-message'
 
 export const CACHE_TTL = 60_000 // 60s — same as GitHub work-items revalidation TTL
 export const TEAM_CACHE_TTL = 10 * 60_000 // Teams change rarely and block visible Linear rows.
-export const MAX_CACHE_ENTRIES = 500
 
 export function isFresh<T>(
   entry: CacheEntry<T> | undefined,
@@ -21,25 +23,58 @@ export function isFresh<T>(
   return entry !== undefined && Date.now() - entry.fetchedAt < ttl
 }
 
-export function evictStaleEntries<T>(
-  cache: Record<string, CacheEntry<T>>,
-  maxEntries = MAX_CACHE_ENTRIES
-): Record<string, CacheEntry<T>> {
-  const keys = Object.keys(cache)
-  if (keys.length <= maxEntries) {
-    return cache
+export function withoutLinearAccountWorkspaces(
+  previous: LinearConnectionStatus,
+  workspaceIds: readonly string[]
+): LinearConnectionStatus {
+  if (!previous.workspaces) {
+    return previous
   }
-  const sorted = keys.sort((a, b) => (cache[a]?.fetchedAt ?? 0) - (cache[b]?.fetchedAt ?? 0))
-  const pruned: Record<string, CacheEntry<T>> = {}
-  for (const key of sorted.slice(sorted.length - maxEntries)) {
-    pruned[key] = cache[key]
+  const removed = new Set(workspaceIds)
+  const workspaces = previous.workspaces.filter((workspace) => !removed.has(workspace.id))
+  if (workspaces.length === previous.workspaces.length) {
+    return previous
   }
-  return pruned
+  const active =
+    workspaces.find((workspace) => workspace.id === previous.activeWorkspaceId) ?? workspaces[0]
+  const selected =
+    workspaces.find((workspace) => workspace.id === previous.selectedWorkspaceId) ?? active
+  const isAll = previous.selectedWorkspaceId === 'all'
+  return {
+    ...previous,
+    connected: workspaces.length > 0,
+    workspaces,
+    viewer: active ?? null,
+    activeWorkspaceId: active?.id ?? null,
+    selectedWorkspaceId: isAll ? 'all' : (selected?.id ?? null),
+    credentialError: (isAll ? workspaces.find((workspace) => workspace.credentialError) : selected)
+      ?.credentialError
+  }
 }
 
 export function looksLikeAuthError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error)
+  const msg = errorMessage(error)
   return /authenticat|unauthorized|401/i.test(msg)
+}
+
+/** Whether an issue read shows that the saved account status may be out of date. */
+export function linearIssueReadOutdatesStatus(
+  data: LinearIssueData | undefined,
+  error: unknown,
+  workspaceId: string | null | undefined,
+  status: LinearConnectionStatus
+): boolean {
+  const failures =
+    error === undefined && data && !Array.isArray(data) && 'errors' in data
+      ? data.errors
+      : undefined
+  const failure = error ?? failures?.[0]?.message
+  return (
+    failures?.some(({ type }) => type === 'auth') === true ||
+    isIntegrationCredentialDecryptionError(failure) ||
+    looksLikeAuthError(failure) ||
+    (error === undefined && shouldRefreshStatusAfterRead(workspaceId, status))
+  )
 }
 
 export function workspaceErrorType(error: unknown): LinearWorkspaceError['type'] {
@@ -51,9 +86,6 @@ export function workspaceErrorType(error: unknown): LinearWorkspaceError['type']
       : typeof (record.response as { status?: unknown } | undefined)?.status === 'number'
         ? ((record.response as { status: number }).status as number)
         : undefined
-  if (looksLikeAuthError(error)) {
-    return 'auth'
-  }
   if (status === 429 || /rate/i.test(record.name ?? '')) {
     return 'rate_limited'
   }
@@ -61,10 +93,6 @@ export function workspaceErrorType(error: unknown): LinearWorkspaceError['type']
     return 'network'
   }
   return 'unknown'
-}
-
-export function workspaceErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 export function getSelectedWorkspaceId(
@@ -80,29 +108,22 @@ export function getSelectedWorkspaceId(
 export function linearSearchCacheKey(
   workspaceId: LinearWorkspaceSelection | null | undefined,
   query: string,
-  limit: number
+  limit: number,
+  teamIds?: readonly string[]
 ): string {
-  return `${workspaceId ?? 'default'}::search::${query}::${limit}`
+  const key = `${workspaceId ?? 'default'}::search::${query}::${limit}`
+  return teamIds ? `${key}::${teamIds.join()}` : key
 }
 
 export function linearListCacheKey(
   workspaceId: LinearWorkspaceSelection | null | undefined,
   filter: 'assigned' | 'created' | 'all' | 'completed',
   limit: number,
-  attributeFilter?: LinearIssueAttributeFilter | null
+  attributeFilter?: LinearIssueAttributeFilter | null,
+  teamIds?: readonly string[]
 ): string {
   const attributeSignature = linearIssueAttributeFilterSignature(attributeFilter)
-  return `${workspaceId ?? 'default'}::list::${filter}::${limit}::${attributeSignature}`
-}
-
-export const LINEAR_LIST_INVALIDATION_VERSION_CAP = 10_000
-export let linearListInvalidationToken: { scope: string; version: number } = {
-  scope: '',
-  version: 0
-}
-
-export function setLinearListInvalidationToken(next: { scope: string; version: number }): void {
-  linearListInvalidationToken = next
+  return `${workspaceId ?? 'default'}::list::${filter}::${limit}::${teamIds?.join() ?? ''}::${attributeSignature}`
 }
 
 export function linearTeamsCacheKey(
@@ -119,7 +140,8 @@ function linearWorkspaceSignature(workspace: LinearWorkspace): string {
     workspace.organizationUrlKey ?? '',
     workspace.displayName,
     workspace.email ?? '',
-    workspace.credentialRevision ?? 0
+    workspace.credentialRevision ?? 0,
+    workspace.credentialError ?? ''
   ].join('\u001f')
 }
 
@@ -147,9 +169,12 @@ export function shouldRefreshStatusAfterRead(
   workspaceId: LinearWorkspaceSelection | null | undefined,
   status: LinearConnectionStatus
 ): boolean {
-  // Why: 'all' reads can hide per-workspace decrypt failures, and a visible
-  // credential error may have been cleared by a successful credential read.
-  return workspaceId === 'all' || status.credentialError !== undefined
+  // All-workspace success can hide individual decrypt failures or clear visible credential errors; recheck per-scope evidence.
+  return (
+    workspaceId === 'all' ||
+    status.credentialError !== undefined ||
+    status.workspaces?.find(({ id }) => id === workspaceId)?.credentialError !== undefined
+  )
 }
 
 export function linearCollectionCacheKey(
@@ -177,7 +202,7 @@ export function collectionWithWorkspaceError<T>(
       {
         workspaceId,
         type: workspaceErrorType(error),
-        message: workspaceErrorMessage(error) || 'Linear request failed.'
+        message: errorMessage(error) || 'Linear request failed.'
       }
     ]
   }
@@ -188,9 +213,10 @@ export function largestCachedCollectionBelowLimit<T>(
   workspaceId: LinearWorkspaceSelection | null | undefined,
   mode: string,
   scopeId: string,
-  limit: number
+  limit: number,
+  cachePrefix?: string | null
 ): LinearCollectionResult<T> | null {
-  const keyPrefix = `${linearCollectionCacheKey(workspaceId, mode, scopeId)}::`
+  const keyPrefix = `${cachePrefix ? `${cachePrefix}::` : ''}${linearCollectionCacheKey(workspaceId, mode, scopeId)}::`
   let best: { limit: number; data: LinearCollectionResult<T> } | null = null
   for (const [key, entry] of Object.entries(cache)) {
     if (!entry?.data || !key.startsWith(keyPrefix)) {
@@ -222,12 +248,12 @@ export function patchLinearIssueCollectionCache(
     if (!canPatchCacheKey(key) || !entry?.data) {
       continue
     }
-    const idx = entry.data.items.findIndex((item) => item.id === issueId)
-    if (idx === -1) {
+    if (!entry.data.items.some((item) => item.id === issueId)) {
       continue
     }
-    const updatedItems = [...entry.data.items]
-    updatedItems[idx] = { ...updatedItems[idx], ...patch }
+    const updatedItems = entry.data.items.map((item) =>
+      item.id === issueId ? { ...item, ...patch } : item
+    )
     nextCache[key] = {
       ...entry,
       data: { ...entry.data, items: updatedItems }

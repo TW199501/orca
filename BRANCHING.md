@@ -1,7 +1,8 @@
 # 分支規範：本 repo 為【第 1 種：貢獻型 fork】
 
 > 完整規範：[分支規範：三種 repo 類型](https://linear.app/elf-express/document/分支規範三種-repo-類型貢獻型-fork私有-fork自有專案-128bf6e5e1f9)（Linear）
-> 本檔只記錄這個 repo 的設定。人與 AI 動手前請先讀完本檔；zh-Hant 翻譯、建置與送上游的細節見 [`docs/zh-hant-fork.md`](./docs/zh-hant-fork.md)。
+> 本檔只記錄這個 repo 的設定。人與 AI 動手前請先讀完本檔。
+> 2026-12-31 起不再維護 zh-Hant 翻譯與其他 fork 修改，`dev` 跟隨上游；繁體中文以上游的 `zh-Hant` 語系為準。
 
 ## 本 repo 資訊
 
@@ -22,13 +23,13 @@ git remote -v
 
 ## 分支用途
 
-| 分支                                        | 用途                                                | 可否提交             | 從哪裡更新          |
-| ------------------------------------------- | --------------------------------------------------- | -------------------- | ------------------- |
-| `main`                                      | 原作者 `main` 的鏡像，只用來同步                    | **不提交，只快轉**   | `upstream/main`     |
-| `dev`                                       | `main` 加上 zh-Hant 語系、fork 工具與修正；整合測試 | 只能經由開發分支合併 | `main`              |
-| `feat/`、`fix/`、`docs/`、`chore/`、`test/` | 開發                                                | 可以                 | 從 `dev` 開出       |
-| `pr/xxx`                                    | 送給原作者的 PR，一個分支一個主題                   | 可以                 | 從 `main` 開出      |
-| `release`                                   | 唯一的穩定版，本機建置都從這裡出                    | **不提交，只快轉**   | 測過的 `origin/dev` |
+| 分支                                        | 用途                                          | 可否提交             | 從哪裡更新          |
+| ------------------------------------------- | --------------------------------------------- | -------------------- | ------------------- |
+| `main`                                      | 原作者 `main` 的鏡像，只用來同步              | **不提交，只快轉**   | `upstream/main`     |
+| `dev`                                       | `main` 加上本 repo 的設定檔（本檔）；整合測試 | 只能經由開發分支合併 | `main`              |
+| `feat/`、`fix/`、`docs/`、`chore/`、`test/` | 開發                                          | 可以                 | 從 `dev` 開出       |
+| `pr/xxx`                                    | 送給原作者的 PR，一個分支一個主題             | 可以                 | 從 `main` 開出      |
+| `release`                                   | 唯一的穩定版，本機建置都從這裡出              | **不提交，只快轉**   | 測過的 `origin/dev` |
 
 ## 常用指令
 
@@ -42,7 +43,7 @@ git merge --ff-only upstream/main
 git push origin main
 ```
 
-更新 dev（合併後另開 `fix/` 分支，依 `docs/zh-hant-fork.md` 修正 `zh-Hant.json`，跑過 `pnpm run verify:localization-catalogs` 與 `pnpm test src/renderer/src/i18n/` 後走 PR）：
+更新 dev：
 
 ```
 git switch dev
@@ -58,13 +59,6 @@ git switch -c feat/e-<編號>-<短名> origin/dev
 ```
 
 發佈（`dev` 測試通過後）：
-
-```
-node config/scripts/zh-hant-sync-release.mjs --no-push   # 先列出會帶進去的提交並在本機快轉
-node config/scripts/zh-hant-sync-release.mjs             # 確認後快轉並推送 release
-```
-
-腳本等同於：
 
 ```
 git fetch origin

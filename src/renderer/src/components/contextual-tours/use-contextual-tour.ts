@@ -1,26 +1,50 @@
 import { useEffect, useRef } from 'react'
-import type { ContextualTourId } from '../../../../shared/contextual-tours'
+import {
+  getContextualTour,
+  type ContextualTourId
+} from '#shared/feature-education/contextual-tours/contextual-tours'
+import {
+  getContextualTourStartStepIndex,
+  hasContextualTourTarget
+} from '@/lib/contextual-tours/contextual-tour-gate'
 import {
   hasFeatureInteraction,
   type FeatureInteractionState
-} from '../../../../shared/feature-interactions'
+} from '#shared/feature-education/interactions/feature-interactions'
 import { useAppStore } from '@/store'
+import { useAppStoreKey } from '@/store/use-app-store-keys'
+import {
+  isContextualTourSessionConsumed,
+  isContextualTourStartBlockedByProgress
+} from '@/store/slices/ui/contextual-tour-start-gates'
+import { appStoreActions } from '@/store/actions'
+import { useTourHeldByStartPage } from './start-page-tour-gate'
+import { WORKSPACE_LIST_REGION_ID } from '../app-rail/app-rail-layout'
 
 const TOUR_SOURCES = {
   'workspace-board': 'workspace_board_visible',
   'workspace-agent-sessions': 'workspace_agent_sessions_visible',
   browser: 'browser_visible',
+  'browser-extensions': 'browser_extensions_visible',
   'client-hosted-browser': 'client_hosted_browser_visible',
   tasks: 'tasks_open',
   automations: 'automations_open',
   'floating-workspace': 'floating_workspace_visible',
-  'workspace-creation': 'workspace_creation_visible'
+  'workspace-creation': 'workspace_creation_visible',
+  'projects-collapse-all': 'project_header_collapsed',
+  'app-rail': 'app_rail_intro',
+  'unified-sidebar': 'unified_sidebar_visible'
 } satisfies Record<ContextualTourId, string>
 
 export type UseContextualTourOptions = {
+  interactionActive?: boolean
   recordFeatureInteraction?: boolean | undefined
   featureInteractionPersisted?: Promise<void> | undefined
   wasFeaturePreviouslyInteracted?: boolean | undefined
+  /** Keeps the tour from starting yet; the interaction still counts. */
+  held?: boolean | undefined
+  /** Give an eligible tour first choice when its target is present. */
+  deferTo?: ContextualTourId | undefined
 }
 
 export function createContextualTourInteractionSnapshot(args: {
@@ -58,27 +82,30 @@ export function useContextualTour(
   options: UseContextualTourOptions = {}
 ): void {
   const {
+    interactionActive = enabled,
     recordFeatureInteraction: shouldRecordFeatureInteraction = true,
     featureInteractionPersisted,
-    wasFeaturePreviouslyInteracted
+    wasFeaturePreviouslyInteracted,
+    held = false,
+    deferTo
   } = options
-  const requestContextualTour = useAppStore((s) => s.requestContextualTour)
-  const suppressContextualTour = useAppStore((s) => s.suppressContextualTour)
-  const recordFeatureInteraction = useAppStore((s) => s.recordFeatureInteraction)
-  const persistedUIReady = useAppStore((s) => s.persistedUIReady)
-  const activeModal = useAppStore((s) => s.activeModal)
-  const activeContextualTourId = useAppStore((s) => s.activeContextualTourId)
-  const activeContextualTourSource = useAppStore((s) => s.activeContextualTourSource)
-  const activeContextualTourSourceDetached = useAppStore(
-    (s) => s.activeContextualTourSourceDetached
+  const requestContextualTour = appStoreActions.requestContextualTour
+  const suppressContextualTour = appStoreActions.suppressContextualTour
+  const recordFeatureInteraction = appStoreActions.recordFeatureInteraction
+  const persistedUIReady = useAppStoreKey('persistedUIReady')
+  const activeModal = useAppStoreKey('activeModal')
+  const heldByStartPage = useTourHeldByStartPage(id, source)
+  const activeContextualTourId = useAppStoreKey('activeContextualTourId')
+  const activeContextualTourSource = useAppStoreKey('activeContextualTourSource')
+  const activeContextualTourSourceDetached = useAppStoreKey('activeContextualTourSourceDetached')
+  const contextualToursSeenIds = useAppStoreKey('contextualToursSeenIds')
+  const contextualToursAutoEligible = useAppStoreKey('contextualToursAutoEligible')
+  const contextualToursStartedThisSession = useAppStoreKey('contextualToursStartedThisSession')
+  const contextualToursOnboardingVisible = useAppStoreKey('contextualToursOnboardingVisible')
+  const contextualToursBlockingSurfaceVisible = useAppStoreKey(
+    'contextualToursBlockingSurfaceVisible'
   )
-  const contextualToursSeenIds = useAppStore((s) => s.contextualToursSeenIds)
-  const contextualToursAutoEligible = useAppStore((s) => s.contextualToursAutoEligible)
-  const contextualTourShownThisSession = useAppStore((s) => s.contextualTourShownThisSession)
-  const contextualToursOnboardingVisible = useAppStore((s) => s.contextualToursOnboardingVisible)
-  const contextualToursBlockingSurfaceVisible = useAppStore(
-    (s) => s.contextualToursBlockingSurfaceVisible
-  )
+  const featureInteractions = useAppStoreKey('featureInteractions')
   const enabledInteractionSnapshotRef = useRef<{
     id: ContextualTourId
     source: string
@@ -87,7 +114,7 @@ export function useContextualTour(
   } | null>(null)
 
   useEffect(() => {
-    if (!enabled || !persistedUIReady) {
+    if (!interactionActive || !persistedUIReady) {
       enabledInteractionSnapshotRef.current = null
       return
     }
@@ -108,13 +135,12 @@ export function useContextualTour(
     enabledInteractionSnapshotRef.current = {
       id,
       source,
-      // Why: recording writes featureInteractions; subscribing here would
-      // retrigger this effect and repeatedly persist the same enabled source.
+      // Recording writes featureInteractions; subscribing would retrigger persistence for the same source.
       wasPreviouslyInteracted: snapshot.wasPreviouslyInteracted,
       persisted: snapshot.persisted
     }
   }, [
-    enabled,
+    interactionActive,
     featureInteractionPersisted,
     id,
     persistedUIReady,
@@ -125,8 +151,7 @@ export function useContextualTour(
   ])
 
   useEffect(() => {
-    // Why: source disable should end through the overlay so a shown tour gets
-    // a cancellation outcome; the store flag also lets pre-render attempts retry.
+    // End shown tours through the overlay for a cancellation outcome; pre-render attempts remain retryable.
     if (
       !enabled &&
       activeContextualTourId === id &&
@@ -148,8 +173,7 @@ export function useContextualTour(
   useEffect(() => {
     return () => {
       const state = useAppStore.getState()
-      // Why: surfaces like sheets can unmount without rendering an `enabled=false`
-      // pass, so suppress their active tour during cleanup too.
+      // Sheets may unmount without an enabled=false render; suppress their active tour during cleanup too.
       if (
         state.activeContextualTourId === id &&
         state.activeContextualTourSource === source &&
@@ -163,25 +187,45 @@ export function useContextualTour(
   useEffect(() => {
     if (
       !enabled ||
+      held ||
       typeof window === 'undefined' ||
       typeof document === 'undefined' ||
       !persistedUIReady ||
       contextualToursAutoEligible !== true ||
       contextualToursOnboardingVisible ||
       contextualToursBlockingSurfaceVisible ||
+      heldByStartPage ||
       activeContextualTourId !== null ||
-      contextualTourShownThisSession ||
-      contextualToursSeenIds.includes(id)
+      contextualToursSeenIds.includes(id) ||
+      isContextualTourSessionConsumed(
+        { contextualToursSeenIds, contextualToursStartedThisSession },
+        id
+      ) ||
+      // Don't watch the page for a tour that can't start.
+      isContextualTourStartBlockedByProgress(
+        { featureInteractions, contextualToursStartedThisSession },
+        id
+      )
     ) {
       return
     }
 
+    const preferred =
+      deferTo &&
+      !contextualToursSeenIds.includes(deferTo) &&
+      !isContextualTourSessionConsumed(
+        { contextualToursSeenIds, contextualToursStartedThisSession },
+        deferTo
+      )
+        ? getContextualTour(deferTo)
+        : null
+    let waitingForMount = preferred !== null
     let frame: number | null = null
     let attempts = 0
     let requestPending = false
     let cancelled = false
     const request = (): void => {
-      if (frame !== null || requestPending) {
+      if (waitingForMount || cancelled || frame !== null || requestPending) {
         return
       }
       requestPending = true
@@ -195,14 +239,20 @@ export function useContextualTour(
         getContextualToursSeenIds: () => useAppStore.getState().contextualToursSeenIds
       }).then((shouldRequest) => {
         requestPending = false
-        if (!shouldRequest) {
+        if (cancelled || !shouldRequest) {
           return
         }
         attempts += 1
         frame = window.requestAnimationFrame(() => {
           frame = null
           const latestSnapshot = enabledInteractionSnapshotRef.current
-          if (useAppStore.getState().contextualToursSeenIds.includes(id)) {
+          if (cancelled || useAppStore.getState().contextualToursSeenIds.includes(id)) {
+            return
+          }
+          if (
+            preferred &&
+            getContextualTourStartStepIndex(preferred, hasContextualTourTarget) !== null
+          ) {
             return
           }
           requestContextualTour(
@@ -217,19 +267,31 @@ export function useContextualTour(
     }
 
     request()
-    const timeout = window.setTimeout(request, 250)
-    const observer =
-      typeof MutationObserver === 'undefined' || !document.body
-        ? null
-        : new MutationObserver(request)
-    observer?.observe(document.body, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ['aria-hidden', 'class', 'data-contextual-tour-target', 'hidden', 'style']
-    })
-    // Why: native prompts and async surface hydration can pause or miss the
-    // first target measurement; retry briefly without long-lived polling.
+    const timeout = window.setTimeout(() => {
+      waitingForMount = false
+      request()
+    }, 250)
+    // Plain terminals may have no selected row. Only sidebar changes can supply one.
+    const root =
+      id === 'unified-sidebar' ? document.getElementById(WORKSPACE_LIST_REGION_ID) : document.body
+    let observer: MutationObserver | null = null
+    if (root && typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver(request)
+      observer.observe(root, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: [
+          'aria-hidden',
+          'class',
+          'data-contextual-tour-target',
+          'hidden',
+          'style',
+          ...(id === 'unified-sidebar' ? ['data-worktree-card-active', 'inert'] : [])
+        ]
+      })
+    }
+    // Bound retries for native prompts and async hydration that delay first measurement.
     const interval = window.setInterval(() => {
       if (attempts >= 20) {
         window.clearInterval(interval)
@@ -251,11 +313,15 @@ export function useContextualTour(
     activeContextualTourId,
     contextualToursBlockingSurfaceVisible,
     activeModal,
+    heldByStartPage,
     contextualToursAutoEligible,
-    contextualTourShownThisSession,
+    contextualToursStartedThisSession,
     contextualToursOnboardingVisible,
     contextualToursSeenIds,
+    deferTo,
     enabled,
+    featureInteractions,
+    held,
     id,
     persistedUIReady,
     requestContextualTour,

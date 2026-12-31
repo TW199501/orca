@@ -1,72 +1,164 @@
-import { ipcMain } from 'electron'
-import { recoverLegacyWorkerTerminalsForRendererStartup } from './legacy-worker-renderer-recovery'
-import { logStartupMilestone } from './startup-diagnostics'
+import type { TerminalRestoreStep } from '#shared/backend/backend-desktop-core-contract'
+import { ipcMain, type WebContents } from 'electron'
+import { abortWhenRendererGone } from '../ipc/renderer-requests/renderer-lifetime-abort'
+import { logStartupMilestone } from '../diagnostics/startup-diagnostics'
 import { mainProcessState as state } from './main-process-state'
-import { resolveOsOpenedDocuments } from './os-opened-documents'
+import { parseOpenInMainWindowRequest } from '#shared/window-ownership/main-window-view-request'
+import { registerDesktopCoreOwnerIpcHandlers } from '../ipc/desktop-core-owner-setting-ipc'
+import { isFullTrustRendererSender } from '../ipc/renderer-requests/main-renderer-sender-trust'
+import { sendToAllFullWindows } from '../window/app-window-routing'
+import {
+  consumePendingOpenMainView,
+  consumeQuitAndStopAllSessionsRequest,
+  openAppViewInMainWindow,
+  quitAfterRendererStoppedAllSessions
+} from './main-window/main-window-actions'
 import {
   onStructuredAgentSessionsHeldChanged,
   structuredAgentSessionsHeld
-} from '../native-chat/agent-session-wire/structured-agent-session-registry'
+} from '../native-chat/agent-session-wire/host/structured-agent-session-registry'
+import { subscribeAgentSessionUploadRemoval } from '../native-chat/agent-session-attachments/agent-session-attachment-store-registry'
+
+async function restoreTerminals(sender: WebContents, step: TerminalRestoreStep): Promise<void> {
+  const lifetime = state.backend?.role === 'runtime' ? abortWhenRendererGone(sender) : null
+  try {
+    if (step === 'prepare') {
+      await Promise.all([
+        state.firstWindowStartupServicesReady,
+        state.managedWslCliStartupBarrierReady
+      ])
+    }
+    if (state.core.runtime) {
+      const { restoreTerminalsForWindow } =
+        await import('./pty-startup/legacy-worker-renderer-recovery')
+      return await restoreTerminalsForWindow(state.core.runtime, step, state)
+    }
+    if (lifetime) {
+      const { createBackendDesktopCoreCalls } =
+        await import('../ipc/runtime-client/backend-core-calls')
+      await createBackendDesktopCoreCalls(state.backend).restoreTerminals(step, lifetime.signal)
+    }
+  } finally {
+    lifetime?.dispose()
+  }
+}
 
 export function registerMainProcessIpcHandlers(): void {
+  registerDesktopCoreOwnerIpcHandlers()
   ipcMain.handle('app:awaitFirstWindowStartupServices', async () => {
     await Promise.all([
       state.firstWindowStartupServicesReady,
       state.managedWslCliStartupBarrierReady
     ])
   })
-  // Why separate from the first-window barrier: host Git needs the shell-PATH
-  // generation and the managed WSL CLI registration, not a daemon PTY provider
-  // or a hook-server bind. Bundling them made worktree hydration wait on a
-  // terminal service it never calls.
+  // Git needs shell PATH/WSL registration, not daemon/hooks; separate barriers keep worktree hydration off terminal startup.
   ipcMain.handle('app:awaitGitEnvironmentStartupBarrier', async () => {
     await Promise.all([state.shellPathReady, state.managedWslCliStartupBarrierReady])
   })
-  ipcMain.handle('app:prepareTerminalStartupRestoration', async () => {
-    await Promise.all([
-      state.firstWindowStartupServicesReady,
-      state.managedWslCliStartupBarrierReady
-    ])
-    await state.runtime?.prepareStructuredAgentSessionStartupRestoration()
-  })
-  // Whether this runtime holds a structured chat (a saved record or one a client created here), which
-  // is when the renderer has chats of this machine's to mirror. Many non-chat paths build the host.
+  ipcMain.handle('app:prepareTerminalStartupRestoration', (event) =>
+    restoreTerminals(event.sender, 'prepare')
+  )
+  // Only hosts holding a saved/new structured chat have local rows for the renderer to mirror.
   ipcMain.handle('app:holdsStructuredAgentSessions', () => structuredAgentSessionsHeld())
   onStructuredAgentSessionsHeldChanged((held) => {
-    const window = state.mainWindow
-    if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
-      window.webContents.send('app:structuredAgentSessionsHeldChanged', held)
-    }
+    sendToAllFullWindows('app:structuredAgentSessionsHeldChanged', held)
   })
-  ipcMain.handle('app:recoverLegacyWorkerTerminalsForRendererStartup', () =>
-    recoverLegacyWorkerTerminalsForRendererStartup({
-      firstWindowStartupServicesReady: state.firstWindowStartupServicesReady,
-      managedWslCliStartupBarrierReady: state.managedWslCliStartupBarrierReady,
-      localPtyProviderStartupReady: state.localPtyProviderStartupReady,
-      reconcile: async () => {
-        await state.runtime?.refreshRestoredOrchestrationAuthority()
-        return state.runtime?.reconcileLegacyWorkerTerminals({ materializeRenderer: true })
-      },
-      onDeferredRecoveryError: (error) => {
-        console.warn('[orchestration] legacy worker provider-ready recovery failed', error)
-      }
-    })
+  // Draft restore checks pastes only once; notify when a later sweep removes them.
+  subscribeAgentSessionUploadRemoval((uploadDir) => {
+    sendToAllFullWindows('app:agentSessionUploadRemoved', uploadDir)
+  })
+  ipcMain.handle('app:recoverLegacyWorkerTerminalsForRendererStartup', async (event, options) => {
+    return restoreTerminals(
+      event.sender,
+      options?.afterReconnect === true ? 'afterReconnect' : 'beforeReconnect'
+    )
+  })
+  // Legacy Settings pull now rides the unified pendingOpenMainView queue.
+  ipcMain.handle('ui:consumePendingOpenSettings', () => false)
+  ipcMain.handle('ui:openInMainWindow', async (event, rawRequest: unknown) => {
+    if (!isFullTrustRendererSender(event.sender)) {
+      throw new Error('Unauthorized ui:openInMainWindow sender')
+    }
+    const request = parseOpenInMainWindowRequest(rawRequest)
+    if (!request) {
+      return { ok: false }
+    }
+    return { ok: await openAppViewInMainWindow(request) }
+  })
+  ipcMain.handle('ui:consumePendingOpenMainView', (event) => {
+    if (!isFullTrustRendererSender(event.sender)) {
+      throw new Error('Unauthorized ui:consumePendingOpenMainView sender')
+    }
+    return consumePendingOpenMainView(event.sender.id)
+  })
+  ipcMain.handle('ui:consumePendingSkillShare', () => state.deepLinks.consumeSkillShare())
+  ipcMain.handle('ui:consumePendingBotLink', async (event) => {
+    const { areHostBotsEnabled } = await import('../bots/access/bot-team-policy')
+    // Bots off: the link only brings Orca forward.
+    if (!areHostBotsEnabled(state.store?.getSettings() ?? state.nativeSettings?.getSettings())) {
+      state.deepLinks.discardConnectorLinks()
+      state.deepLinks.consumeBotLink()
+      return null
+    }
+    // Rides the bot link's doorbell; the renderer pulls again for any link pending beside it.
+    const connectorLink = state.deepLinks.consumeConnectorLink()
+    if (connectorLink) {
+      return { kind: 'connector-link', ...connectorLink }
+    }
+    const accessRequest = state.deepLinks.consumeAccessRequest()
+    if (accessRequest) {
+      return { kind: 'access-request', ...accessRequest }
+    }
+    const accountLink = state.deepLinks.consumeAccountLink()
+    if (accountLink) {
+      return { kind: 'account-link', ...accountLink }
+    }
+    const botShareId = state.deepLinks.consumeBotShare()
+    if (botShareId) {
+      return { kind: 'bot-share', shareId: botShareId }
+    }
+    if (state.backend?.role === 'runtime') {
+      const backend = state.backend
+      return state.deepLinks.resolveBotLink(async (link) => {
+        const lifetime = abortWhenRendererGone(event.sender)
+        try {
+          const { createBackendDesktopCoreCalls } =
+            await import('../ipc/runtime-client/backend-core-calls')
+          return await createBackendDesktopCoreCalls(backend).openBotDeepLink(link, lifetime.signal)
+        } finally {
+          lifetime.dispose()
+        }
+      })
+    }
+    const link = state.deepLinks.consumeBotLink()
+    if (!link) {
+      return null
+    }
+    if (!state.store) {
+      return { kind: 'missing' }
+    }
+    const { openBotDeepLink } = await import('../bots/links/bot-deep-link-open')
+    return openBotDeepLink(state.store, link, state.core.runtime)
+  })
+  ipcMain.handle('ui:consumePendingQuitAndStopAllSessions', (event) =>
+    consumeQuitAndStopAllSessionsRequest(event.sender.id)
   )
-  // Why: the renderer pulls this once its ui:openSettings listener attaches, so a Settings request queued before mount isn't lost.
-  ipcMain.handle('ui:consumePendingOpenSettings', (event) =>
-    state.pendingOpenSettings.matches(event.sender.id, { consume: true })
+  ipcMain.handle('ui:quitAfterStoppingAllSessions', (event, backendIncarnation?: string) =>
+    quitAfterRendererStoppedAllSessions(event.sender.id, backendIncarnation)
   )
-  ipcMain.handle('ui:consumePendingSkillShare', () => state.skillShareDeepLinks.consume())
-  // Why: the renderer pulls this once its ui:openMarkdownFiles listener attaches, so a
-  // cold-start "Open With" queued before mount still opens. The pull doubles as the proof
-  // that the listener is live, which is what lets main start pushing.
+  ipcMain.handle('ui:consumePendingPluginInstallLink', () => state.pluginInstallLinks.consume())
+  // Pull delivers cold-start Open With and proves the listener is ready for later pushes.
   ipcMain.handle('ui:consumePendingMarkdownFileOpens', async () => {
     state.osDocumentOpenListenerReady = true
     const filePaths = state.osOpenedDocuments.consume()
+    if (filePaths.length === 0) {
+      return []
+    }
     try {
+      const { resolveOsOpenedDocuments } = await import('./open-routing/os-opened-documents')
       return await resolveOsOpenedDocuments(filePaths)
     } catch (error) {
-      // Why restored: the renderer never received these, so a later mount must still get them.
+      // Restore undelivered paths so a later renderer mount can retry.
       state.osOpenedDocuments.restore(filePaths)
       throw error
     }

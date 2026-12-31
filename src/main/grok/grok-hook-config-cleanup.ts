@@ -1,9 +1,8 @@
 import {
   createManagedCommandMatcher,
-  hookDefinitionHasManagedCommand,
-  removeManagedCommands,
-  type HooksConfig
-} from '../agent-hooks/installer-utils'
+  stripManagedHookEntries
+} from '../agent-hooks/installation/commands/managed-hook-command-matching'
+import type { HooksConfig } from '../agent-hooks/installation/configuration/hook-config-schema'
 
 export type GrokHookConfigCleanup = {
   config: HooksConfig
@@ -17,28 +16,8 @@ export function removeManagedGrokHookEntries(
   const nextConfig = { ...config }
   const nextHooks = { ...config.hooks }
   const isManagedCommand = createManagedCommandMatcher(scriptFileName)
-  let removedAny = false
 
-  for (const [eventName, definitions] of Object.entries(nextHooks)) {
-    if (!Array.isArray(definitions)) {
-      continue
-    }
-    if (
-      definitions.some((definition) =>
-        hookDefinitionHasManagedCommand(definition, isManagedCommand)
-      )
-    ) {
-      removedAny = true
-    }
-    const cleaned = removeManagedCommands(definitions, isManagedCommand)
-    if (cleaned.length === 0) {
-      delete nextHooks[eventName]
-    } else {
-      nextHooks[eventName] = cleaned
-    }
-  }
-
-  if (!removedAny) {
+  if (!stripManagedHookEntries(nextHooks, isManagedCommand)) {
     return { config, removedAny: false }
   }
   if (Object.keys(nextHooks).length === 0) {
@@ -49,10 +28,7 @@ export function removeManagedGrokHookEntries(
   return { config: nextConfig, removedAny: true }
 }
 
-// Why not "the whole object is empty": orca-status.json is Orca-owned, so once no hook entries
-// remain the file has no reason to exist. Keying off total emptiness leaves a stray non-hook key
-// (a `$schema`, say) behind, and the user-cleared install guard then reads that remnant as a
-// deliberate opt-out and never reinstalls.
+// Remove Orca-owned hookless remnants even with schema keys, or they look like a deliberate user opt-out.
 export function isOrcaOwnedRemnant(config: HooksConfig): boolean {
   return Object.keys(config.hooks ?? {}).length === 0
 }

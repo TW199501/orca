@@ -1,13 +1,14 @@
+import { QuickCommandRecovery } from '../../../../src/terminal/quick-commands/quick-command-recovery'
+import { WorkspaceRoute } from '../../../../src/navigation/workspace-route'
 import { MobileSessionRouteScreen } from '../../../../src/session/MobileSessionRouteScreen'
 
-/**
- * Web sibling for the session screen.
- *
- * The shell renders this page for this route, so there is no shell to mount here and no flag to
- * read. The screen reads its own params, so this file is the whole of the difference: its native
- * sibling reaches OrcaMobileWebShellView, whose module calls requireNativeViewManager at import and
- * throws in a browser, and the route manifest imports every route.
- */
+// Render screen directly: native sibling imports a shell module that throws in browsers, and manifest imports every route.
 export default function MobileSessionScreen() {
-  return <MobileSessionRouteScreen />
+  return (
+    <QuickCommandRecovery>
+      <WorkspaceRoute>
+        <MobileSessionRouteScreen />
+      </WorkspaceRoute>
+    </QuickCommandRecovery>
+  )
 }

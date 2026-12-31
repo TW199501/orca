@@ -1,59 +1,57 @@
-// Sprite-sheet keyframe CSS for the pet overlay. Kept as a pure module so the
-// pacing math is unit-testable without mounting the overlay or a DOM.
-
-// Mirror of the importer's per-frame cap (pet.ts zod schema): a hold longer than
-// this at render would freeze the overlay, so reject it on the render side too.
+// Mirror the importer’s frame-duration cap to prevent corrupted holds from freezing playback.
 const MAX_FRAME_DURATION_MS = 60_000
 
-export type SpriteAnimationCss = {
+type SpriteAnimationCss = {
   keyframesCss: string
   animationCss: string
 }
 
-export type SpriteAnimationCssInput = {
+type SpriteAnimationCssInput = {
   // Sanitized `@keyframes` identifier; folded with the restart key by the caller.
   keyframesId: string
   frames: number
   fps: number
   frameWidth: number
   scale: number
-  // Vertical offset selecting the animation's row on the sheet.
-  rowOffsetY: number
   // Per-frame holds in ms; uneven pacing renders when they pass validation.
   frameDurationsMs: number[] | undefined
+  animate: boolean
 }
 
-// Why: sprite keyframes are runtime CSS, not user-visible copy; translated CSS
-// keywords make the browser discard the animation, so keep them out of i18n.
+// Low-power animations (#82854) can't move a layer that holds nothing but an image, so paint this with it.
+export const OFFLOADABLE_IMAGE_BACKGROUND = 'linear-gradient(transparent, transparent)'
+
+// Moves the strip by transform: background-position repaints, and wakes the page for every frame of the display.
+// Keep runtime CSS keywords outside translation so locales cannot invalidate animation.
 export function buildSpriteAnimationCss({
   keyframesId,
   frames,
   fps,
   frameWidth,
   scale,
-  rowOffsetY,
-  frameDurationsMs
+  frameDurationsMs,
+  animate
 }: SpriteAnimationCssInput): SpriteAnimationCss {
   const name = `pet-${keyframesId}`
+  // Keep play state in the shorthand: changing `animation` alone would reset it to running.
+  const playState = animate ? 'running' : 'paused'
   const durations = validFrameDurations(frameDurationsMs, frames)
   if (durations) {
     const totalMs = durations.reduce((sum, ms) => sum + ms, 0)
-    // Why: Codex pets hold frames unevenly (idle rests ~1.9s on its last frame).
-    // steps() can't express that, so emit one step-end stop per frame.
-    const stops = stepEndStops(durations, totalMs, frameWidth, scale, rowOffsetY)
+    // Uneven holds require one step-end stop per frame; steps() supports only uniform pacing.
+    const stops = stepEndStops(durations, totalMs, frameWidth, scale)
     if (stops) {
       return {
         keyframesCss: `@keyframes ${name} { ${stops.join(' ')} }`,
-        animationCss: `${name} ${totalMs / 1000}s step-end infinite`
+        animationCss: `${name} ${totalMs / 1000}s step-end infinite ${playState}`
       }
     }
   }
-  // Uniform sheet fps: one steps() run across the row.
   const duration = Math.max(0.1, frames / Math.max(0.1, fps))
   const endX = -(frames * frameWidth * scale)
   return {
-    keyframesCss: `@keyframes ${name} { from { background-position: 0px ${rowOffsetY}px; } to { background-position: ${endX}px ${rowOffsetY}px; } }`,
-    animationCss: `${name} ${duration}s steps(${frames}) infinite`
+    keyframesCss: `@keyframes ${name} { to { transform: translateX(${endX}px); } }`,
+    animationCss: `${name} ${duration}s steps(${frames}) infinite ${playState}`
   }
 }
 
@@ -61,9 +59,7 @@ function validFrameDurations(
   frameDurationsMs: number[] | undefined,
   frames: number
 ): number[] | null {
-  // Why: Array.isArray + bounds, not a truthiness check — persisted/RPC-synced
-  // sprites are untrusted, so a corrupt non-array or out-of-range hold falls back
-  // to uniform pacing instead of throwing or freezing the overlay.
+  // Validate untrusted persisted/RPC arrays and duration bounds; fall back to uniform pacing instead of throwing/freezing.
   if (
     Array.isArray(frameDurationsMs) &&
     frameDurationsMs.length === frames &&
@@ -74,15 +70,12 @@ function validFrameDurations(
   return null
 }
 
-// Cumulative step-end stops, one per frame. Returns null (→ uniform fallback)
-// when a frame is too short to survive 4-decimal precision (two stops collapse,
-// or the final stop rounds to 100%) so no frame is silently dropped.
+// Return null when 4-decimal stops collapse or reach 100% early so uniform fallback keeps every frame visible.
 function stepEndStops(
   durations: number[],
   totalMs: number,
   frameWidth: number,
-  scale: number,
-  rowOffsetY: number
+  scale: number
 ): string[] | null {
   const stops: string[] = []
   let elapsedMs = 0
@@ -94,7 +87,7 @@ function stepEndStops(
     }
     previousPct = pct
     const x = -(index * frameWidth * scale)
-    stops.push(`${pct}% { background-position: ${x}px ${rowOffsetY}px; }`)
+    stops.push(`${pct}% { transform: translateX(${x}px); }`)
     elapsedMs += durations[index]
   }
   return stops

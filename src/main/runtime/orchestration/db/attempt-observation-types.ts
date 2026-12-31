@@ -6,13 +6,13 @@ export type AttemptObservationFacet =
   | 'liveness'
   | 'outcome'
 
-export type AttemptProcessTurnObservation = {
+type AttemptProcessTurnObservation = {
   process: 'running' | 'stopped' | 'unknown'
   turn: 'working' | 'waiting' | 'finished' | 'unknown'
   quiet?: boolean
 }
 
-export type AttemptArtifactGitEvidence = {
+type AttemptArtifactGitEvidence = {
   artifacts: 'present' | 'absent' | 'unknown'
   git: 'changed' | 'clean' | 'unknown'
 }
@@ -31,19 +31,17 @@ export type AttemptWorkerReport =
       late?: boolean
     }
 
-export type AttemptCoordinatorAcknowledgment = {
+type AttemptCoordinatorAcknowledgment = {
   status: 'pending' | 'acknowledged'
   reportId?: string
 }
 
-export type AttemptLivenessObservation = PtyLivenessVerdict
-
-export type AttemptAdditiveOutcomeFact = {
+type AttemptAdditiveOutcomeFact = {
   outcome: 'outcome_unknown' | 'finished_unverified'
   reason: string
 }
 
-export type AttemptObservationPayloadByFacet = {
+type AttemptObservationPayloadByFacet = {
   process_turn: AttemptProcessTurnObservation
   artifact_git: AttemptArtifactGitEvidence
   worker_report: AttemptWorkerReport
@@ -106,4 +104,5 @@ export type AttemptOutcomeProjection = {
   coordinatorAcknowledgment: AttemptCoordinatorAcknowledgment | null
   liveness: AttemptLivenessObservation & { freshness: AttemptFreshness }
 }
-import type { PtyLivenessVerdict } from '../../../../shared/pty-liveness-verdict'
+
+import type { PtyLivenessVerdict as AttemptLivenessObservation } from '#shared/terminal/pty/lifecycle/pty-liveness-verdict'

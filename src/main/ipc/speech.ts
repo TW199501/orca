@@ -1,76 +1,160 @@
-import { ipcMain, BrowserWindow, systemPreferences } from 'electron'
-import { join } from 'node:path'
-import { writeFile, unlink } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
-import { SPEECH_MODEL_CATALOG } from '../speech/model-catalog'
+import { isSecretUnavailableError } from '../credentials/protected-secret-async-cache'
+import { isDesktopCoreOwnerBackend } from '#shared/backend/desktop-core-owner-switch'
+import { broadcastToAllWindows } from '../host/full-window-broadcast-port'
+import type { IpcMainEvent, IpcMainInvokeEvent, MessagePortMain } from 'electron'
+import type { IpcHandleRegistrar } from './lazy-ipc-handle-group'
+import { abortWhenRendererGone } from './renderer-requests/renderer-lifetime-abort'
+import { dictationTermsFor } from '#shared/speech/dictation/dictation-dictionary'
+import { dictationTextSettingsFor } from '#shared/speech/dictation/dictation-cleanup'
+import { findSpeechEngineModulesDir } from '../speech/stt-worker-paths'
+import { MAX_CLOUD_AUDIO_SAMPLES } from '../speech/openai-transcription-client'
+import {
+  getCatalogModel,
+  SPEECH_MODEL_CATALOG,
+  suggestHostSpeechModel
+} from '../speech/model-catalog'
 import { deleteLocalSpeechModel } from '../speech/speech-model-deletion'
+import type { SttAudioReplay } from '../speech/stt-worker-process'
 import { getSpeechModelManager, getSpeechSttService } from '../speech/speech-runtime-service'
+import { getSupportedSpeechModels } from '../speech/speech-platform-support'
+import { reconcileUnsupportedSpeechSettings } from '../speech/speech-platform-settings'
 import {
   clearOpenAiSpeechApiKey,
   getOpenAiSpeechApiKeyProtection,
-  hasOpenAiSpeechApiKey,
-  saveOpenAiSpeechApiKey
+  hasOpenAiSpeechApiKey
 } from '../speech/openai-api-key-store'
-import type { Store } from '../persistence'
+import {
+  saveVerifiedOpenAiCompatibleSpeechProvider,
+  saveVerifiedOpenAiSpeechApiKey
+} from '../speech/openai-api-key-verification'
+import {
+  clearOpenAiCompatibleSpeechProvider,
+  summarizeOpenAiCompatibleSpeechProvider
+} from '../speech/openai-compatible-speech-provider-store'
+import type { DictationContext, OpenAiCompatibleSpeechProvider } from '#shared/speech/speech-types'
+import type { Store } from '../persistence/loading-store/store'
+import type { DictationCleanupResult } from '#shared/speech/dictation/dictation-cleanup'
+import { cancelDictationCleanup, cleanUpDictatedText } from '../speech/dictation-cleanup-service'
+import type { CommitMessageAgentEnvironmentResolvers } from '../text-generation/execution/commit-message-agent-environment'
 
-export function registerSpeechHandlers(store: Store): void {
-  ipcMain.handle('speech:getCatalog', () => {
-    return SPEECH_MODEL_CATALOG
+// Ten minutes of fast speech is under 20,000 characters; anything far past it isn't dictation.
+const MAX_CLEANUP_TEXT_LENGTH = 100_000
+
+export function registerSpeechHandlers(
+  store: Store,
+  agentEnvResolvers: CommitMessageAgentEnvironmentResolvers | undefined,
+  ipc: IpcHandleRegistrar,
+  requestMicrophone: () => Promise<unknown>
+): (event: IpcMainEvent, sessionId: string) => void {
+  reconcileUnsupportedSpeechSettings(store)
+
+  ipc.handle(
+    'speech:cleanUpDictation',
+    (
+      _event,
+      args: { text: string; context?: DictationContext; requestId: string }
+    ): Promise<DictationCleanupResult> => {
+      if (typeof args?.text !== 'string' || args.text.length > MAX_CLEANUP_TEXT_LENGTH) {
+        return Promise.resolve({
+          status: 'failed',
+          reason: 'Dictated text is too long to clean up.'
+        })
+      }
+      return cleanUpDictatedText(
+        {
+          text: args.text,
+          terms: dictationTermsFor(store.getSettings().voice, {
+            dictationTerms: args.context?.repoTerms,
+            displayName: args.context?.repoName
+          }),
+          requestId: typeof args.requestId === 'string' ? args.requestId : undefined
+        },
+        { getSettings: () => store.getSettings(), getAgentEnvResolvers: () => agentEnvResolvers }
+      )
+    }
+  )
+
+  ipc.handle('speech:cancelDictationCleanup', (_event, requestId: unknown) => {
+    if (typeof requestId === 'string') {
+      cancelDictationCleanup(requestId)
+    }
   })
 
-  ipcMain.handle('speech:getModelStates', async () => {
-    return getSpeechModelManager(store).getModelStates()
+  ipc.handle('speech:getCatalog', async (_event, options?: { recommend?: boolean }) => {
+    const catalog = getSupportedSpeechModels(SPEECH_MODEL_CATALOG)
+    if (!options?.recommend) {
+      return catalog
+    }
+    const suggested = await suggestHostSpeechModel(catalog, store.getSettings(), async () =>
+      getSpeechSttService(store).hasSpeechGpu(await findSpeechEngineModulesDir())
+    )
+    return catalog.map((model) => ({ ...model, recommended: model === suggested }))
   })
-
-  ipcMain.handle('speech:getOpenAiApiKeyStatus', async () => {
-    return { configured: hasOpenAiSpeechApiKey(), protection: getOpenAiSpeechApiKeyProtection() }
+  ipc.handle('speech:getModelStates', (_event, request?: string | { setup: string }) =>
+    getSpeechModelManager(store).getModelStates(
+      typeof request === 'string' ? { record: request } : { setup: request?.setup }
+    )
+  )
+  ipc.handle('speech:getOpenAiApiKeyStatus', async () => ({
+    configured: await hasOpenAiSpeechApiKey(),
+    protection: await getOpenAiSpeechApiKeyProtection()
+  }))
+  ipc.handle('speech:saveOpenAiApiKey', async (_event, apiKey: string) => {
+    await saveVerifiedOpenAiSpeechApiKey(apiKey)
+    return { configured: true, protection: await getOpenAiSpeechApiKeyProtection() }
   })
-
-  ipcMain.handle('speech:saveOpenAiApiKey', async (_event, apiKey: string) => {
-    saveOpenAiSpeechApiKey(apiKey)
-    return { configured: true, protection: getOpenAiSpeechApiKeyProtection() }
-  })
-
-  ipcMain.handle('speech:clearOpenAiApiKey', async () => {
-    clearOpenAiSpeechApiKey()
+  ipc.handle('speech:clearOpenAiApiKey', async () => {
+    await clearOpenAiSpeechApiKey()
     return { configured: false, protection: null }
   })
+  ipc.handle('speech:getOpenAiCompatibleProvider', async () => {
+    try {
+      return await summarizeOpenAiCompatibleSpeechProvider()
+    } catch (error) {
+      if (isDesktopCoreOwnerBackend() && isSecretUnavailableError(error)) {
+        throw error
+      }
+      return null
+    }
+  })
+  ipc.handle(
+    'speech:saveOpenAiCompatibleProvider',
+    (_event, input: OpenAiCompatibleSpeechProvider) =>
+      saveVerifiedOpenAiCompatibleSpeechProvider(input)
+  )
+  ipc.handle('speech:clearOpenAiCompatibleProvider', () => clearOpenAiCompatibleSpeechProvider())
 
-  ipcMain.handle('speech:downloadModel', async (event, modelId: string) => {
+  ipc.handle('speech:downloadModel', async (event, modelId: string) => {
     const manager = getSpeechModelManager(store)
-    const window = BrowserWindow.fromWebContents(event.sender)
-    if (!window) {
+    const { sender } = event
+    if (sender.isDestroyed()) {
       return
     }
+    // A backend sender ends on reload. The desktop routes progress to the current full windows.
+    const windowSender = isDesktopCoreOwnerBackend() ? undefined : sender
     const clearProgressCallback = manager.setProgressCallback((id, progress) => {
-      if (!window.isDestroyed()) {
-        window.webContents.send('speech:downloadProgress', { modelId: id, progress })
+      if (windowSender) {
+        if (!windowSender.isDestroyed()) {
+          windowSender.send('speech:downloadProgress', { modelId: id, progress })
+        }
+      } else if (id === modelId) {
+        broadcastToAllWindows('speech:downloadProgress', { modelId, progress })
       }
     })
-    // Why: ModelManager is process-wide; scope this BrowserWindow closure to
-    // the download/window lifetime so stale windows are not retained.
-    let progressCallbackCleared = false
-    const cleanupProgressCallback = (): void => {
-      if (progressCallbackCleared) {
-        return
-      }
-      progressCallbackCleared = true
-      window.off('closed', cleanupProgressCallback)
-      clearProgressCallback()
-    }
-    window.once('closed', cleanupProgressCallback)
+    windowSender?.once('destroyed', clearProgressCallback)
     try {
       await manager.downloadModel(modelId)
     } finally {
-      cleanupProgressCallback()
+      windowSender?.off('destroyed', clearProgressCallback)
+      clearProgressCallback()
     }
   })
 
-  ipcMain.handle('speech:cancelDownload', async (_event, modelId: string) => {
-    getSpeechModelManager(store).cancelDownload(modelId)
+  ipc.handle('speech:cancelDownload', async (_event, modelId: string) => {
+    await getSpeechModelManager(store).cancelDownload(modelId)
   })
 
-  ipcMain.handle('speech:deleteModel', async (_event, modelId: string) => {
+  ipc.handle('speech:deleteModel', async (_event, modelId: string) => {
     await deleteLocalSpeechModel({
       store,
       modelManager: getSpeechModelManager(store),
@@ -79,136 +163,281 @@ export function registerSpeechHandlers(store: Store): void {
     })
   })
 
-  const getHotwordsFilePath = (content: string): string => {
-    const digest = createHash('sha256').update(content).digest('hex').slice(0, 12)
-    // Why: sherpa-onnx cannot read non-ASCII Windows paths, so co-locate the
-    // hotwords file with the ASCII-safe model cache instead of userData.
-    return join(getSpeechModelManager(store).getModelsDir(), `speech-hotwords-${digest}.txt`)
+  return registerDictationHandlers(store, ipc, requestMicrophone)
+}
+
+type DesktopRun = { owner: string; close: () => void; streaming: boolean; replay?: SttAudioReplay }
+
+function registerReplayHandlers(
+  ipc: IpcHandleRegistrar,
+  find: (senderId: number, sessionId: string) => DesktopRun | undefined
+): void {
+  ipc.handle(
+    'speech:audioBehind',
+    (event, sessionId: string, generation: string, decoded: number) => {
+      const run = find(event.sender.id, sessionId)
+      if (run && run.owner === generation) {
+        run.replay?.behind(decoded)
+      }
+    }
+  )
+  ipc.handle(
+    'speech:replaceAudio',
+    (
+      event: IpcMainInvokeEvent & { ports?: MessagePortMain[] },
+      sessionId: string,
+      generation: string
+    ) => {
+      const run = find(event.sender.id, sessionId)
+      const port = event.ports?.[0]
+      if (!port || !run || run.owner !== generation || !run.replay?.replace(port)) {
+        throw new Error('dictation_canceled')
+      }
+      event.ports?.pop()
+      run.replay = undefined
+    }
+  )
+}
+
+function sendReplayProgress(
+  sender: Electron.WebContents,
+  sessionId: string,
+  generation: string,
+  msg: { type: 'coverage' | 'replay' | 'final'; samples?: number; text?: string }
+): void {
+  const payload = msg.type === 'final' ? { text: msg.text ?? '', sessionId } : { sessionId }
+  sender.send(`speech:${msg.type}`, payload, { generation, samples: msg.samples })
+}
+
+function registerDictationHandlers(
+  store: Store,
+  ipc: IpcHandleRegistrar,
+  requestMicrophone: () => Promise<unknown>
+): (event: IpcMainEvent, sessionId: string) => void {
+  // Renderer run ids restart per document; a retired document's owner must not be reused by its successor.
+  const retiredDocumentCounts = new Map<number, number>()
+  const getDesktopOwner = (senderId: number, sessionId: string): string =>
+    `desktop:${senderId}:${retiredDocumentCounts.get(senderId) ?? 0}:${sessionId}`
+
+  let nextRun = 0
+  const runs = new Map<string, DesktopRun>()
+  if (isDesktopCoreOwnerBackend()) {
+    registerReplayHandlers(ipc, (senderId, sessionId) =>
+      runs.get(getDesktopOwner(senderId, sessionId))
+    )
+  }
+  const dictationListeners = new Map<number, { owner: string; cleanup: () => void }>()
+
+  // The preload posts a session's audio port just before its start, on the same ordered pipe.
+  const pendingPermissions = new Set<string>()
+  const pendingAudioPorts = new Map<string, MessagePortMain>()
+  const handleAudioPort = (event: IpcMainEvent, sessionId: string): void => {
+    const port = event.ports[0]
+    if (port) {
+      pendingAudioPorts.set(getDesktopOwner(event.sender.id, sessionId), port)
+    }
   }
 
-  const getDesktopOwner = (senderId: number, sessionId: string): string =>
-    `desktop:${senderId}:${sessionId}`
-
-  ipcMain.handle(
+  ipc.handle(
     'speech:startDictation',
-    async (event, modelId: string, hotwords?: string[], sessionId = 'desktop') => {
-      const window = BrowserWindow.fromWebContents(event.sender)
-      if (!window) {
-        return
+    async (
+      event: IpcMainInvokeEvent & { ports?: MessagePortMain[] },
+      modelId: string,
+      context?: DictationContext,
+      sessionId = 'desktop'
+    ) => {
+      const senderId = event.sender.id
+      const key = getDesktopOwner(senderId, sessionId)
+      const backend = isDesktopCoreOwnerBackend() && !!event.ports
+      if (backend && runs.has(key)) {
+        throw new Error('dictation_canceled')
       }
-      let resolvedHotwordsPath: string | undefined
-      let windowClosed = false
-      const owner = getDesktopOwner(event.sender.id, sessionId)
-      const cleanupOnWindowClosed = (): void => {
-        windowClosed = true
+      const owner = backend ? `${key}:${++nextRun}` : key
+      const audioPort = backend ? event.ports?.pop() : pendingAudioPorts.get(owner)
+      pendingAudioPorts.delete(owner)
+      let directAudio = false
+      const { sender } = event
+      if (sender.isDestroyed()) {
+        audioPort?.close()
+        return { directAudio }
+      }
+      let rendererRetired = false
+      const rendererLifetime = abortWhenRendererGone(event.sender)
+      let sessionListenerRemoved = false
+      let sessionReady = false
+      const cleanupOnRendererGone = (): void => {
+        if (!rendererRetired && getDesktopOwner(senderId, sessionId) === owner) {
+          retiredDocumentCounts.set(senderId, (retiredDocumentCounts.get(senderId) ?? 0) + 1)
+        }
+        rendererRetired = true
+        pendingPermissions.delete(owner)
+        cleanupSessionListener()
         void getSpeechSttService(store)
-          .stopDictation(owner)
-          .finally(() => {
-            if (resolvedHotwordsPath) {
-              unlink(resolvedHotwordsPath).catch(() => {})
-            }
-          })
+          .stopDictation(owner, { discard: true })
           .catch(() => {})
       }
       const cleanupSessionListener = (): void => {
-        window.off('closed', cleanupOnWindowClosed)
+        if (runs.get(key)?.owner === owner) {
+          runs.delete(key)
+          if (!directAudio) {
+            audioPort?.close()
+          }
+        }
+        sessionListenerRemoved = true
+        rendererLifetime.dispose()
+        if (dictationListeners.get(senderId)?.cleanup === cleanupSessionListener) {
+          dictationListeners.delete(senderId)
+        }
       }
-      window.once('closed', cleanupOnWindowClosed)
+      rendererLifetime.signal.addEventListener('abort', cleanupOnRendererGone, { once: true })
+      const run: DesktopRun = { owner, close: cleanupSessionListener, streaming: false }
+      if (backend) {
+        runs.set(key, run)
+      }
 
       try {
-        // Why: on macOS, the Electron binary needs explicit TCC permission for
-        // the microphone. Without it, getUserMedia succeeds but returns a silent
-        // stream (all zeros). Check status and attempt to trigger the system
-        // permission prompt if not yet granted.
+        // macOS can return silent microphone streams without TCC permission; request it before capture.
         if (process.platform === 'darwin') {
-          const micStatus = systemPreferences.getMediaAccessStatus('microphone')
-          if (micStatus !== 'granted') {
-            await systemPreferences.askForMediaAccess('microphone')
-            const newStatus = systemPreferences.getMediaAccessStatus('microphone')
-            if (newStatus !== 'granted') {
-              throw new Error(
-                'Microphone access not granted. In System Settings > Privacy & Security > Microphone, ' +
-                  'click "+" and add the Electron app, then restart Orca.'
-              )
+          pendingPermissions.add(owner)
+          try {
+            await requestMicrophone()
+            if (!pendingPermissions.has(owner)) {
+              cleanupSessionListener()
+              return { directAudio }
             }
+          } finally {
+            pendingPermissions.delete(owner)
           }
         }
 
-        if (hotwords && hotwords.length > 0) {
-          const content = `${hotwords.map((w) => `${w} :2.0`).join('\n')}\n`
-          const hotwordsFilePath = getHotwordsFilePath(content)
-          await writeFile(hotwordsFilePath, content, 'utf-8')
-          resolvedHotwordsPath = hotwordsFilePath
-        }
-
-        if (windowClosed || window.isDestroyed()) {
+        if (rendererRetired || sender.isDestroyed()) {
           cleanupSessionListener()
-          if (resolvedHotwordsPath) {
-            unlink(resolvedHotwordsPath).catch(() => {})
-          }
-          return
+          return { directAudio }
         }
 
         await getSpeechSttService(store).startDictation(
           modelId,
           (msg) => {
-            if (window.isDestroyed()) {
+            if (msg.type === 'ready') {
+              sessionReady = true
+            }
+            if (rendererRetired || sender.isDestroyed() || (backend && runs.get(key) !== run)) {
               return
             }
             switch (msg.type) {
               case 'ready':
-                window.webContents.send('speech:ready', { sessionId })
+                if (backend && audioPort) {
+                  directAudio = getSpeechSttService(store).attachAudioPort(
+                    owner,
+                    audioPort,
+                    (control) => {
+                      run.replay = control
+                    }
+                  )
+                  run.streaming = !directAudio
+                }
+                sender.send('speech:ready', { sessionId })
                 break
               case 'partial':
-                window.webContents.send('speech:partial', { text: msg.text ?? '', sessionId })
+                sender.send('speech:partial', { text: msg.text ?? '', sessionId })
                 break
               case 'final':
-                window.webContents.send('speech:final', { text: msg.text ?? '', sessionId })
+              case 'coverage':
+              case 'replay':
+                if (msg.type === 'final' && msg.samples === undefined) {
+                  sender.send('speech:final', { text: msg.text ?? '', sessionId })
+                } else {
+                  sendReplayProgress(sender, sessionId, owner, msg)
+                }
+                break
+              case 'speech-pending':
+                sender.send('speech:pending', { pending: msg.pending, sessionId })
                 break
               case 'stopped':
                 cleanupSessionListener()
-                window.webContents.send('speech:stopped', { sessionId })
+                sender.send('speech:stopped', { sessionId })
                 break
               case 'error':
-                window.webContents.send('speech:error', { error: msg.error ?? '', sessionId })
+                sender.send('speech:error', { error: msg.error ?? '', sessionId })
                 void getSpeechSttService(store)
-                  .stopDictation(owner)
+                  .stopDictation(owner, { discard: backend })
                   .catch(() => undefined)
                   .finally(cleanupSessionListener)
                 break
             }
           },
-          resolvedHotwordsPath,
-          owner
+          dictationTermsFor(store.getSettings().voice, {
+            dictationTerms: context?.repoTerms,
+            displayName: context?.repoName
+          }),
+          owner,
+          dictationTextSettingsFor(store.getSettings())
         )
-        if (resolvedHotwordsPath) {
-          unlink(resolvedHotwordsPath).catch(() => {})
+        // Coalesced starts install no sink; only an accepted start supersedes the close hook.
+        if (backend) {
+          if (!sessionReady || runs.get(key) !== run) {
+            throw new Error('dictation_canceled')
+          }
+          if (getCatalogModel(modelId)?.provider !== 'local') {
+            return { directAudio, cloudSampleLimit: MAX_CLOUD_AUDIO_SAMPLES }
+          }
+        } else if (sessionReady) {
+          directAudio =
+            audioPort !== undefined && getSpeechSttService(store).attachAudioPort(owner, audioPort)
+          dictationListeners.get(senderId)?.cleanup()
+          if (!sessionListenerRemoved) {
+            dictationListeners.set(senderId, { owner, cleanup: cleanupSessionListener })
+          }
+        } else {
+          cleanupSessionListener()
         }
+        if (run.replay) {
+          return { directAudio, generation: owner, stallSeconds: run.replay.stallSeconds }
+        }
+        return { directAudio }
       } catch (err) {
         cleanupSessionListener()
-        if (resolvedHotwordsPath) {
-          unlink(resolvedHotwordsPath).catch(() => {})
-        }
         throw err
+      } finally {
+        if (!directAudio) {
+          audioPort?.close()
+        }
       }
     }
   )
 
-  ipcMain.handle(
+  ipc.handle(
     'speech:feedAudio',
-    async (_event, buffer: Buffer, sampleRate: number, sessionId = 'desktop') => {
-      // Why: the preload sends audio as a Buffer to avoid Float32Array data
-      // being zeroed out during contextBridge + IPC serialization.
+    async (_event, buffer: Uint8Array, sampleRate: number, sessionId = 'desktop') => {
+      // Preload sends bytes because contextBridge/IPC can zero Float32Array data.
       const samples = new Float32Array(buffer.buffer, buffer.byteOffset, buffer.byteLength / 4)
-      getSpeechSttService(store).feedAudio(
-        samples,
-        sampleRate,
-        getDesktopOwner(_event.sender.id, sessionId)
-      )
+      const key = getDesktopOwner(_event.sender.id, sessionId)
+      const run = runs.get(key)
+      if (run && !run.streaming) {
+        return false
+      }
+      return getSpeechSttService(store).feedAudio(samples, sampleRate, run?.owner ?? key)
     }
   )
 
-  ipcMain.handle('speech:stopDictation', async (_event, sessionId = 'desktop') => {
-    await getSpeechSttService(store).stopDictation(getDesktopOwner(_event.sender.id, sessionId))
-  })
+  const handleStop =
+    (discard: boolean) =>
+    async (event: IpcMainInvokeEvent, sessionId = 'desktop'): Promise<void> => {
+      const key = getDesktopOwner(event.sender.id, sessionId)
+      const run = runs.get(key)
+      const owner = run?.owner ?? key
+      if (discard) {
+        run?.close()
+      }
+      pendingPermissions.delete(owner)
+      const listener = dictationListeners.get(event.sender.id)
+      await getSpeechSttService(store).stopDictation(owner, { discard })
+      run?.close()
+      if (listener?.owner === owner) {
+        listener.cleanup()
+      }
+    }
+  ipc.handle('speech:stopDictation', handleStop(false))
+  ipc.handle('speech:cancelDictation', handleStop(true))
+  return handleAudioPort
 }

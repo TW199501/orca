@@ -1,14 +1,15 @@
-import { getPtyIpc } from '../../pty-host-bindings'
+import { getPtyIpc } from '../../../runtime/terminal/pty/pty-host-bindings'
 import type { OrcaRuntimeService } from '../../../runtime/orca-runtime'
-import { tryGetProviderForPty } from '../provider/registry'
-import { providerSnapshotRequiredPtys } from '../delivery/visibility-state'
-import type { PtyPendingDataDrainQueue } from '../../pty-pending-data-drain-queue'
+import type { PtyMainBufferSnapshot } from '#shared/terminal/replay/pty-main-buffer-snapshot'
+import { tryGetProviderForPty } from '../../../providers/pty/registry'
+import { providerSnapshotRequiredPtys } from '../../../pty/delivery/visibility-state'
+import type { PtyPendingDataDrainQueue } from '../../../pty/delivery/pty-pending-data-drain-queue'
 import {
   getPtyRendererDeliveryDebugSnapshot,
   installPowerSignalBreadcrumbs,
   resetPtyRendererDeliveryDebug,
   type PtyRendererDeliveryDebugSnapshot
-} from '../delivery/debug'
+} from '../../../pty/delivery/debug'
 
 function normalizeSnapshotScrollbackRows(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -29,56 +30,56 @@ export function installPtySnapshotIpcHandlers(deps: {
     async (
       _event,
       args: { id?: unknown; opts?: { scrollbackRows?: unknown } }
-    ): Promise<{
-      data: string
-      frameRestoreAnsi?: string
-      cols: number
-      rows: number
-      cwd?: string | null
-      lastTitle?: string
-      seq?: number
-      pendingDeliveryStartSeq?: number
-      source?: 'headless' | 'renderer'
-      alternateScreen?: boolean
-      scrollbackAnsi?: string
-      pendingEscapeTailAnsi?: string
-      kittyKeyboardFlags?: number
-      terminalOwner?: 'shell'
-    } | null> => {
+    ): Promise<PtyMainBufferSnapshot | null> => {
       if (!runtime || typeof args?.id !== 'string' || args.id.length === 0) {
         return null
       }
       const scrollbackRows = normalizeSnapshotScrollbackRows(args.opts?.scrollbackRows)
       try {
-        const runtimeSeqBeforeSnapshot = runtime.getPtyOutputSequence(args.id)
+        const runtimeSeqBeforeSnapshot = runtime.parts.output.getPtyOutputSequence(args.id)
+        const sentBeforeSnapshot = pendingData.get(args.id)?.startSeq ?? runtimeSeqBeforeSnapshot
         const providerSnapshotRequired = providerSnapshotRequiredPtys.has(args.id)
         const providerSnapshot = providerSnapshotRequired
           ? await tryGetProviderForPty(args.id)?.getBufferSnapshot?.(args.id, {
               scrollbackRows
             })
           : null
-        // Why: after a data gap main holds only the retained tail; returning it as a full snapshot would erase older scrollback.
+        // Main's retained tail cannot replace full history after a data gap.
         if (providerSnapshotRequired && !providerSnapshot) {
           return null
         }
-        const snapshot =
+        const { screens } = runtime.parts
+        let image =
           providerSnapshot ??
-          (await runtime.serializeHiddenOutputRecoveryBuffer(args.id, {
-            scrollbackRows
-          }))
-        if (!snapshot || typeof snapshot.seq !== 'number') {
+          (await screens.serializeHiddenOutputRecoveryBuffer(args.id, { scrollbackRows }))
+        // A capture still running for an earlier reader misses output the pane already shows.
+        if (!providerSnapshot && image?.seq !== undefined && image.seq < sentBeforeSnapshot) {
+          image = await screens.serializeHiddenOutputRecoveryBuffer(args.id, { scrollbackRows })
+        }
+        if (!image) {
+          return null
+        }
+        // Images drop OSC palette mutations whatever their source; main's model also tracks theme pushes (#58726).
+        const colorState = runtime.parts.screens.readHeadlessTerminalColorState(
+          args.id,
+          runtimeSeqBeforeSnapshot
+        )
+        const snapshot = colorState ? { ...image, colorState } : image
+        if (typeof snapshot.seq !== 'number') {
           return snapshot
         }
-        // Why: the renderer's post-restore dedupe needs this pending-queue bound, or a stale baseline swallows new chunks whose seq sits below the snapshot counter.
+        // Include the pending-queue boundary so restore deduplication cannot swallow unseen live chunks.
         const pending = pendingData.get(args.id)
         if (pending && typeof pending.startSeq !== 'number') {
-          // Why: a seq-less backlog cannot be bounded — stay conservative.
           return snapshot
         }
+        // Runtime recovery can return a provider snapshot ahead of main's stream; floor with
+        // runtimeSeqBeforeSnapshot so the renderer keeps its dedup baseline for undelivered bytes.
         return {
           ...snapshot,
           pendingDeliveryStartSeq: Math.min(
-            pending?.startSeq ?? (providerSnapshot ? runtimeSeqBeforeSnapshot : snapshot.seq),
+            pending?.startSeq ?? runtimeSeqBeforeSnapshot,
+            runtimeSeqBeforeSnapshot,
             snapshot.seq
           )
         }
@@ -88,12 +89,26 @@ export function installPtySnapshotIpcHandlers(deps: {
     }
   )
 
-  // Why: main owns side effects, so this replay restores title state only — never historical bells/completions (no-attention-replay rule, terminal-side-effect-authority.md).
+  ipcMain.handle(
+    'pty:getPlaceholderImages',
+    (_event, args: { id?: unknown; imageIds?: unknown; screen?: unknown }): string[] => {
+      if (!runtime || typeof args?.id !== 'string' || !Array.isArray(args.imageIds)) {
+        return []
+      }
+      return runtime.parts.screens.readPlaceholderImageCommands(
+        args.id,
+        new Set(args.imageIds.filter((imageId) => Number.isInteger(imageId))),
+        args.screen === 'alternate' ? 'alternate' : 'normal'
+      )
+    }
+  )
+
+  // Restore title only; replay must not repeat historical attention effects.
   ipcMain.handle('pty:sideEffectSnapshot', (_event, args: { id: string }) => {
     if (!runtime || typeof args?.id !== 'string' || args.id.length === 0) {
       return null
     }
-    return runtime.getTerminalSideEffectSnapshot(args.id)
+    return runtime.parts.output.getTerminalSideEffectSnapshot(args.id)
   })
 
   installPowerSignalBreadcrumbs()

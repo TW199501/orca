@@ -1,58 +1,78 @@
-import { useCallback, useRef, useState } from 'react'
-import { View, Text, StyleSheet, Pressable, ActivityIndicator, BackHandler } from 'react-native'
+import { useCallback, useState } from 'react'
+import { StyleSheet, View, BackHandler, Text } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router'
-import { ChevronLeft } from 'lucide-react-native'
-import { resolvePairConfirmRouteState } from '../src/transport/pair-confirm-state'
+import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from 'expo-router'
+import { ChevronLeft, Laptop } from 'lucide-react-native'
+import { pairConfirmServerName } from '../src/pairing/pair-confirm-server-name'
+import { resolvePairingPeerIdentity } from '../src/pairing/pairing-peer-identity'
 import {
-  startPreProfilePairing,
-  type PreProfilePairingAttempt
-} from '../src/transport/pre-profile-pairing-coordinator'
-import type { ConnectionLogEntry } from '../src/transport/types'
-import { useRefreshHostClient } from '../src/transport/client-context'
-import { colors, spacing, radii, typography } from '../src/theme/mobile-theme'
-import { ConnectionLog } from '../src/components/ConnectionLog'
-import {
-  loadMobileOnboardingSteps,
-  mobileOnboardingDestination
-} from '../src/onboarding/mobile-onboarding-plan'
-
-type Status = 'awaiting-confirm' | 'connecting' | 'error'
-
-// Why: cap how long the user stares at "Connecting…" during pairing.
-// rpc-client retries forever by design (good for live sessions), but for
-// the *initial* pair we want a hard ceiling so a half-broken Tailscale
-// route surfaces an actionable error with the log visible, instead of
-// spinning silently. ~25s allows for one full connect-timeout + a retry.
-const PAIRING_OVERALL_TIMEOUT_MS = 25_000
+  resolvePairConfirmRouteState,
+  type PairConfirmRouteState
+} from '../src/pairing/pair-confirm-state'
+import { radii, spacing, typography, type } from '../src/theme/mobile-theme'
+import { themedStyleSheet, useThemedStyles } from '../src/theme/themed-styles'
+import { useMobileTranslation } from '../src/i18n/use-mobile-translation'
+import { MobileStateView } from '../src/components/feedback/MobileStateView'
+import { NavBar } from '../src/components/nav-bar/NavBar'
+import { NavBarButton } from '../src/components/nav-bar/NavBarButton'
+import { SheetPrimaryButton } from '../src/components/sheets/SheetPrimaryButton'
+import { SheetSecondaryButton } from '../src/components/sheets/SheetSecondaryButton'
+import { newCodeNeeded } from '../src/pairing/pairing-failure'
+import { PairingConnectingView } from '../src/pairing/PairingConnectingView'
+import { PairingFailureView } from '../src/pairing/PairingFailureView'
+import { PastePairingCodeSheet } from '../src/pairing/PastePairingCodeSheet'
+import { useFirstPairing } from '../src/pairing/use-first-pairing'
 
 export default function PairConfirmScreen() {
-  const router = useRouter()
-  const refreshHostClient = useRefreshHostClient()
-  const insets = useSafeAreaInsets()
-  const params = useLocalSearchParams<{ code?: string }>()
-  const [status, setStatus] = useState<Status>('awaiting-confirm')
-  const [errorMessage, setErrorMessage] = useState('')
-  const [logs, setLogs] = useState<ConnectionLogEntry[]>([])
-  // Why: collect logs in a ref so the rpc-client callback (which closures
-  // over the initial state setter) always sees the freshest list and we
-  // batch fewer setState calls when entries arrive in bursts.
-  const logsRef = useRef<ConnectionLogEntry[]>([])
-  const mountedRef = useRef(true)
-  const activePairingAttemptRef = useRef<PreProfilePairingAttempt | null>(null)
+  const t = useMobileTranslation()
+  const params = useLocalSearchParams<{ code?: string | string[] }>()
+  const code = typeof params.code === 'string' ? params.code : undefined
+  return (
+    <PairConfirmContent
+      key={code}
+      // Named only when this phone's own page asked that server for the pairing.
+      serverName={pairConfirmServerName(code)}
+      routeState={resolvePairConfirmRouteState(params.code, t)}
+    />
+  )
+}
 
-  const routeState = resolvePairConfirmRouteState(params.code)
+function PairConfirmContent({
+  routeState,
+  serverName
+}: {
+  routeState: PairConfirmRouteState
+  serverName: string | null
+}) {
+  const styles = useThemedStyles(stylesSheet)
+  const t = useMobileTranslation()
+  const router = useRouter()
+  const navigation = useNavigation()
+  const insets = useSafeAreaInsets()
+  const pairing = useFirstPairing()
+  const { state, stop } = pairing
+  const [pasteVisible, setPasteVisible] = useState(false)
+
   const offer = routeState.offer
-  const resolvedStatus =
-    status === 'awaiting-confirm' && routeState.kind === 'error' ? 'error' : status
-  const resolvedErrorMessage =
-    status === 'awaiting-confirm' && routeState.kind === 'error'
-      ? routeState.errorMessage
-      : errorMessage
+  const peerIdentity = offer ? resolvePairingPeerIdentity(offer) : null
+  const failure =
+    state.at === 'failed'
+      ? state.failure
+      : state.at === 'idle' && routeState.kind === 'error'
+        ? newCodeNeeded(routeState.errorMessage)
+        : null
 
   const cancel = useCallback(() => {
-    router.replace('/')
-  }, [router])
+    stop()
+    // A link opens this screen twice, over whatever it replaced (usePairingLinks and Expo's own /pair), so its Back goes Home.
+    const { index, routes } = navigation.getState() ?? { index: 0, routes: [] }
+    const beneath = routes[index - 1]?.name
+    if (beneath !== undefined && beneath !== 'pair-confirm') {
+      router.back()
+    } else {
+      router.replace('/')
+    }
+  }, [navigation, router, stop])
 
   useFocusEffect(
     useCallback(() => {
@@ -64,223 +84,144 @@ export default function PairConfirmScreen() {
     }, [cancel])
   )
 
-  const setPairConfirmRootRef = useCallback((node: View | null): void => {
-    if (node !== null) {
-      mountedRef.current = true
-      return
-    }
-    // Why: pairing attempts can outlive the visible route; dispose them when
-    // the confirm screen detaches without a passive cleanup-only Effect.
-    mountedRef.current = false
-    activePairingAttemptRef.current?.dispose()
-    activePairingAttemptRef.current = null
-  }, [])
-
-  async function confirm() {
-    if (!offer) {
-      return
-    }
-    setStatus('connecting')
-    logsRef.current = []
-    setLogs([])
-    activePairingAttemptRef.current?.dispose()
-
-    const attempt = startPreProfilePairing({
-      offer,
-      timeoutMs: PAIRING_OVERALL_TIMEOUT_MS,
-      connectOptions: {
-        onLog: (entry) => {
-          if (!mountedRef.current || activePairingAttemptRef.current !== attempt) {
-            return
-          }
-          logsRef.current = [...logsRef.current, entry]
-          setLogs(logsRef.current)
-        }
-      }
-    })
-    activePairingAttemptRef.current = attempt
-    try {
-      const { hostId } = await attempt.result
-      const attemptIsCurrent = activePairingAttemptRef.current === attempt
-      attempt.dispose()
-      if (activePairingAttemptRef.current === attempt) {
-        activePairingAttemptRef.current = null
-      }
-      if (!mountedRef.current || !attemptIsCurrent) {
-        return
-      }
-      // Why: re-pairing the same desktop now reuses its existing host id
-      // (STA-1840 dedup), so a client cached under that id from an earlier
-      // pairing would keep the stale endpoint/relay. Close it so the
-      // Refresh any cached client from the newly persisted pairing profile.
-      refreshHostClient(hostId)
-      const onboardingSteps = await loadMobileOnboardingSteps()
-      if (!mountedRef.current) {
-        return
-      }
-      router.replace(mobileOnboardingDestination(onboardingSteps, hostId))
-    } catch (err) {
-      const timedOut = attempt.timedOut
-      const attemptIsCurrent = activePairingAttemptRef.current === attempt
-      attempt.dispose()
-      if (activePairingAttemptRef.current === attempt) {
-        activePairingAttemptRef.current = null
-      }
-      if (!mountedRef.current || !attemptIsCurrent) {
-        return
-      }
-      console.warn('[pair-confirm] connect failed', err)
-      setStatus('error')
-      setErrorMessage(
-        timedOut
-          ? `Couldn't connect within ${PAIRING_OVERALL_TIMEOUT_MS / 1000}s — see log below for where it stalled`
-          : `Pairing failed: ${err instanceof Error ? err.message : String(err)}`
-      )
-    }
+  function openScan() {
+    // Home first: Back from the camera would otherwise show this screen's own second copy.
+    router.dismissTo('/')
+    router.push('/pair-scan')
   }
 
-  const containerPadding = { paddingTop: insets.top + spacing.sm }
+  let body
+  if (failure) {
+    body = (
+      <PairingFailureView
+        failure={failure}
+        camera={false}
+        onRetry={pairing.retry}
+        onScan={openScan}
+        onPaste={() => setPasteVisible(true)}
+        bottomInset={insets.bottom}
+      />
+    )
+  } else if (offer && state.at === 'idle') {
+    body = (
+      <>
+        <MobileStateView
+          icon={Laptop}
+          title={
+            serverName
+              ? t('app.pairConfirm.pairNamedServer', 'Pair with {{server}}?', {
+                  server: serverName
+                })
+              : t('app.pairConfirm.pairThisComputer', 'Pair with this computer?')
+          }
+          message={t('app.pairConfirm.onlyYourOwn', 'Only pair with a computer you trust.')}
+        >
+          {peerIdentity && (peerIdentity.endpointHost || peerIdentity.fingerprint) ? (
+            <View style={styles.identityCard}>
+              {peerIdentity.endpointHost ? (
+                <View style={styles.identityRow}>
+                  <Text style={styles.identityLabel}>
+                    {t('app.pairConfirm.addressLabel', 'Address')}
+                  </Text>
+                  <Text style={styles.identityValue} numberOfLines={1} ellipsizeMode="middle">
+                    {peerIdentity.endpointHost}
+                  </Text>
+                </View>
+              ) : null}
+              {peerIdentity.fingerprint ? (
+                <View
+                  style={[
+                    styles.identityRow,
+                    peerIdentity.endpointHost ? styles.identityRowSeparated : null
+                  ]}
+                >
+                  <Text style={styles.identityLabel}>
+                    {t('app.pairConfirm.keyFingerprintLabel', 'Key fingerprint')}
+                  </Text>
+                  <Text style={styles.identityValue} selectable>
+                    {peerIdentity.fingerprint}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+        </MobileStateView>
+        <View style={[styles.foot, { paddingBottom: Math.max(insets.bottom, spacing.lg) }]}>
+          <SheetPrimaryButton
+            label={t('app.pairConfirm.pairButton', 'Pair')}
+            onPress={() => void pairing.pair(offer)}
+          />
+          <SheetSecondaryButton label={t('common.cancel', 'Cancel')} onPress={cancel} />
+        </View>
+      </>
+    )
+  } else {
+    body = (
+      <PairingConnectingView
+        paired={state.at === 'paired'}
+        onCancel={cancel}
+        bottomInset={insets.bottom}
+      />
+    )
+  }
 
   return (
-    <View ref={setPairConfirmRootRef} style={[styles.container, containerPadding]}>
-      <Pressable style={styles.backButton} onPress={cancel}>
-        <ChevronLeft size={22} color={colors.textSecondary} />
-      </Pressable>
-
-      <View style={styles.content}>
-        {offer && resolvedStatus === 'awaiting-confirm' && (
-          <>
-            <Text style={styles.title}>Pair with this desktop?</Text>
-            <Text style={styles.subtitle}>
-              You opened a pairing link from your desktop. Confirm to add it to your hosts.
-            </Text>
-            <View style={styles.actionStack}>
-              <Pressable style={styles.primaryButton} onPress={() => void confirm()}>
-                <Text style={styles.primaryButtonText}>Pair</Text>
-              </Pressable>
-              <Pressable style={styles.secondaryButton} onPress={cancel}>
-                <Text style={styles.secondaryButtonText}>Cancel</Text>
-              </Pressable>
-            </View>
-          </>
-        )}
-
-        {resolvedStatus === 'connecting' && (
-          <>
-            <ActivityIndicator size="large" color={colors.textSecondary} />
-            <Text style={styles.connectingText}>Connecting…</Text>
-            <View style={styles.logSlot}>
-              <ConnectionLog entries={logs} title="Pairing log" />
-            </View>
-          </>
-        )}
-
-        {resolvedStatus === 'error' && (
-          <>
-            <Text style={styles.errorText}>{resolvedErrorMessage}</Text>
-            {logs.length > 0 && (
-              <View style={styles.logSlot}>
-                <ConnectionLog entries={logs} title="Pairing log" />
-              </View>
-            )}
-            <View style={styles.actionStack}>
-              <Pressable style={styles.primaryButton} onPress={cancel}>
-                <Text style={styles.primaryButtonText}>Back to home</Text>
-              </Pressable>
-            </View>
-          </>
-        )}
-      </View>
+    <View ref={pairing.rootRef} style={[styles.container, { paddingTop: insets.top }]}>
+      <NavBar
+        leading={
+          <NavBarButton
+            icon={ChevronLeft}
+            accessibilityLabel={t('common.back', 'Back')}
+            onPress={cancel}
+          />
+        }
+      />
+      {body}
+      <PastePairingCodeSheet
+        visible={pasteVisible}
+        onCode={(_code, pasted) => {
+          setPasteVisible(false)
+          void pairing.pair(pasted)
+        }}
+        onCancel={() => setPasteVisible(false)}
+      />
     </View>
   )
 }
 
-const styles = StyleSheet.create({
+const stylesSheet = themedStyleSheet((colors) => ({
   container: {
     flex: 1,
-    backgroundColor: colors.bgBase,
-    padding: spacing.lg
+    backgroundColor: colors.bgBase
   },
-  backButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+  foot: {
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg
+  },
+  identityCard: {
+    backgroundColor: colors.translucentFill,
+    borderRadius: radii.group,
+    overflow: 'hidden'
+  },
+  identityRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: spacing.sm
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    minHeight: 48,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm
   },
-  content: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingHorizontal: spacing.sm,
-    // Why: nudges the centered group slightly above the geometric
-    // middle so the eye reads it as visually centered above the home
-    // indicator / nav bar.
-    paddingBottom: spacing.xl * 2
+  identityRowSeparated: {
+    borderTopColor: colors.separator,
+    borderTopWidth: StyleSheet.hairlineWidth
   },
-  title: {
-    fontSize: typography.titleSize,
-    fontWeight: '600',
+  identityLabel: { ...type.rowSubtitle, color: colors.textSecondary },
+  identityValue: {
     color: colors.textPrimary,
-    marginBottom: spacing.sm,
-    textAlign: 'center'
-  },
-  subtitle: {
-    fontSize: typography.bodySize,
-    color: colors.textSecondary,
-    lineHeight: 20,
-    marginBottom: spacing.xl,
-    textAlign: 'center',
-    maxWidth: 520,
-    alignSelf: 'center'
-  },
-  actionStack: {
-    width: '100%',
-    maxWidth: 360,
-    alignSelf: 'center'
-  },
-  primaryButton: {
-    width: '100%',
-    backgroundColor: colors.textPrimary,
-    paddingHorizontal: spacing.xl,
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radii.button,
-    alignItems: 'center',
-    marginBottom: spacing.sm
-  },
-  primaryButtonText: {
-    color: colors.bgBase,
-    fontSize: typography.bodySize,
-    fontWeight: '600'
-  },
-  secondaryButton: {
-    width: '100%',
-    paddingHorizontal: spacing.xl,
-    paddingVertical: spacing.sm + 2,
-    borderRadius: radii.button,
-    alignItems: 'center'
-  },
-  secondaryButtonText: {
-    color: colors.textSecondary,
-    fontSize: typography.bodySize,
-    fontWeight: '500'
-  },
-  connectingText: {
-    color: colors.textSecondary,
-    fontSize: typography.bodySize,
-    marginTop: spacing.lg,
-    textAlign: 'center'
-  },
-  logSlot: {
-    width: '100%',
-    marginTop: spacing.lg,
-    marginBottom: spacing.md
-  },
-  errorText: {
-    color: colors.statusRed,
-    fontSize: typography.bodySize,
-    textAlign: 'center',
-    marginBottom: spacing.xl,
-    lineHeight: 20
+    flexShrink: 1,
+    fontFamily: typography.monoFamily,
+    fontSize: typography.metaSize,
+    textAlign: 'right'
   }
-})
+}))

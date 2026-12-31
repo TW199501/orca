@@ -1,17 +1,15 @@
 import type { DetailComment } from './mobile-tasks-provider-detail-types'
-import type {
-  TuiAgent,
-  TaskProvider,
-  GitHubProjectSettings,
-  GitHubProjectRef
-} from './mobile-tasks-dependencies'
-import type { GitHubProjectSortDirection } from '../../../src/shared/github/project-types'
+import type { TuiAgent } from '#shared/agent-launch/catalog/tui-agent'
+import type { TaskProvider } from '#shared/work-items/task-providers'
+import type { GitHubProjectSettings } from './project-board/github-project-reference'
+import type { GitHubProjectIdentity as GitHubProjectRef } from '#shared/github/projects/project-identity'
+import type { GitHubProjectSortDirection } from '#shared/github/projects/project-types'
+import type { JiraIssueFilter } from '#shared/jira/jira-types'
+import type { JiraIssueKeyCasing } from '#shared/ui-chrome/ui-chrome-types'
 
 export type GitHubTaskKind = 'issues' | 'prs'
 
-export type GitHubMode = GitHubTaskKind | 'project'
-
-export type GitHubPreset = 'issues' | 'my-issues' | 'prs' | 'my-prs' | 'review'
+type GitHubPreset = 'issues' | 'my-issues' | 'prs' | 'my-prs' | 'review'
 
 export type GitLabView = 'project' | 'todos'
 
@@ -19,9 +17,7 @@ export type GitLabFilter = 'opened' | 'merged' | 'closed' | 'all'
 
 export type LinearFilter = 'assigned' | 'created' | 'all' | 'completed'
 
-export type LinearViewMode = 'list' | 'board'
-
-export type LinearGroupBy = 'none' | 'status' | 'assignee' | 'priority' | 'team'
+export type LinearGroupBy = 'status' | 'assignee' | 'priority' | 'team'
 
 export type LinearOrderBy = 'priority' | 'updated' | 'identifier'
 
@@ -46,6 +42,8 @@ export type TaskResumeState = {
   githubProjectHiddenFieldIdsByView?: Record<string, string[]>
   linearPreset?: LinearFilter
   linearQuery?: string
+  jiraPreset?: JiraIssueFilter
+  jiraQuery?: string
 }
 
 export type RuntimeTaskSettings = {
@@ -58,6 +56,7 @@ export type RuntimeTaskSettings = {
   defaultRepoSelection?: string[] | null
   defaultLinearTeamSelection?: string[] | null
   githubProjects?: GitHubProjectSettings
+  jiraIssueKeyCasing?: JiraIssueKeyCasing
 }
 
 export type LinearWorkspace = {
@@ -66,14 +65,7 @@ export type LinearWorkspace = {
   displayName?: string
 }
 
-export type LinearStatusResponse = {
-  connected?: boolean
-  workspaces?: LinearWorkspace[]
-  selectedWorkspaceId?: string | 'all' | null
-  activeWorkspaceId?: string | null
-}
-
-export type GitHubIssueType = {
+type GitHubIssueType = {
   id: string
   name: string
   color: string | null
@@ -108,12 +100,12 @@ export type GitHubProjectField =
       }>
     }
 
-export type GitHubProjectSort = {
+type GitHubProjectSort = {
   direction: GitHubProjectSortDirection
   field: GitHubProjectField
 }
 
-export type GitHubProjectFieldValue =
+type GitHubProjectFieldValue =
   | { kind: 'single-select'; fieldId: string; optionId: string; name: string; color: string }
   | {
       kind: 'iteration'
@@ -128,13 +120,6 @@ export type GitHubProjectFieldValue =
   | { kind: 'date'; fieldId: string; date: string }
   | { kind: 'labels'; fieldId: string; labels: Array<{ name: string; color: string }> }
   | { kind: 'users'; fieldId: string; users: Array<{ login: string; name: string | null }> }
-
-export type GitHubProjectFieldMutationValue =
-  | { kind: 'text'; text: string }
-  | { kind: 'number'; number: number }
-  | { kind: 'date'; date: string }
-  | { kind: 'single-select'; optionId: string }
-  | { kind: 'iteration'; iterationId: string }
 
 export type GitHubProjectRow = {
   id: string
@@ -152,6 +137,11 @@ export type GitHubProjectRow = {
     labels: Array<{ name: string; color: string }>
     assignees: Array<{ login: string; name: string | null }>
     parentIssue?: { number: number; title: string; url: string } | null
+    subIssuesProgress?: { completed: number; total: number; percentCompleted: number } | null
+    linkedPullRequests?: {
+      pullRequests: { number: number; title: string; url: string }[]
+      totalCount: number
+    } | null
   }
   fieldValuesByFieldId?: Record<string, GitHubProjectFieldValue>
   updatedAt: string

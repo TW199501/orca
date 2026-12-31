@@ -1,6 +1,6 @@
 import type React from 'react'
-import { isScreenSubmitShortcut } from '@/lib/screen-submit-shortcut'
-import type { PrimaryAction } from '../../source-control-primary-action'
+import { isScreenSubmitShortcut } from '@/lib/keyboard/screen-submit-shortcut'
+import type { PrimaryAction } from '@/lib/source-control/actions/source-control-primary-action-types'
 
 export function handleSourceControlCommitShortcut(
   event: React.KeyboardEvent<HTMLElement>,
@@ -10,7 +10,11 @@ export function handleSourceControlCommitShortcut(
   if (primaryAction.disabled || primaryAction.kind !== 'commit' || !isScreenSubmitShortcut(event)) {
     return
   }
-  // Why: the handler lives on the Source Control root, so the shortcut cannot fire from the editor, terminal, or another sidebar tab.
+  // Scope the shortcut to Source Control so editor/terminal/other sidebar keystrokes cannot commit.
+  // Why: React portals (the AI Fix prompt) bubble through the panel while rendered outside its DOM.
+  if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) {
+    return
+  }
   event.preventDefault()
   event.stopPropagation()
   onCommit()

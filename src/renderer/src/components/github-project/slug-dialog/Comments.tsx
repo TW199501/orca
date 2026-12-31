@@ -1,24 +1,27 @@
-import type { RuntimeClientTarget } from '../../../../../shared/runtime-client-target'
-import React, { useState } from 'react'
+import { useCommentField } from '@/components/diff-comments/use-comment-field'
+import type { RuntimeClientTarget } from '../../../../../shared/remote-runtime/host-catalog/runtime-client-target'
+import React, { useState, type RefObject } from 'react'
 import { Send } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
-import CommentMarkdown from '@/components/sidebar/CommentMarkdown'
-import { callRuntimeRpc } from '@/runtime/runtime-rpc-client'
+import CommentMarkdown from '@/components/comment-markdown/CommentMarkdown'
+import { gitHubEmojiMarkdown } from '@/components/github/github-emoji-shortcodes'
+import { HiddenCommentFold } from '@/components/github/HiddenCommentFold'
+import { gitHubSlugApiForTarget } from '@/runtime/repository-github/github-slug-owner-api'
+import { getCommentBodySubmitState } from '@/lib/source-control/review/comments/comment-body-submit-state'
+import type { PRComment } from '../../../../../shared/github/comments/comment-types'
 import {
-  getCommentBodySubmitState,
-  hasBoundedCommentBodyText
-} from '@/lib/comment-body-submit-state'
-import type { PRComment } from '../../../../../shared/github/comment-types'
-import type {
-  GitHubProjectCommentMutationResult,
-  GitHubProjectMutationResult
-} from '../../../../../shared/github/project-result-types'
-import { translate } from '@/i18n/i18n'
-
-function getRuntimeTarget(target: RuntimeClientTarget) {
-  return target.kind === 'environment' ? target : null
-}
+  savedReviewTextKey,
+  useUnsentReviewText
+} from '@/lib/source-control/review/comments/use-unsent-review-text'
+import { projectViewSourceScope } from '@/store/github/cache/cache-identity'
+import { githubWorkItemTargetKey } from '#shared/github/work-items/work-item-target'
+import type { GitHubWorkItemProjectOrigin } from '@/components/github/github-work-item-identity'
+import { useTranslate } from '@/i18n/use-translate'
+import { projectViewErrorMessage } from '../auth-errors/project-view-error-copy'
+import { rejectedProjectEdit } from '../auth-errors/rejected-project-edit'
+import { errorMessage } from '../../../../../shared/errors/error-message'
+import { useCountUnsavedEdit } from './use-count-unsaved-edit'
 
 export function CommentsList({
   owner,
@@ -26,6 +29,7 @@ export function CommentsList({
   host,
   comments,
   sourceTarget,
+  unsavedEditsRef,
   onChange
 }: {
   owner: string
@@ -33,16 +37,15 @@ export function CommentsList({
   host?: string
   comments: PRComment[]
   sourceTarget: RuntimeClientTarget
-  onChange: (next: PRComment[]) => void
+  unsavedEditsRef: RefObject<number>
+  onChange: (update: (current: PRComment[]) => PRComment[]) => void
 }): React.JSX.Element {
+  const t = useTranslate()
   return (
     <div className="flex flex-col gap-3">
       {comments.length === 0 ? (
         <div className="text-xs italic text-muted-foreground">
-          {translate(
-            'auto.components.github.project.slug.dialog.Comments.5f104bf855',
-            'No comments yet.'
-          )}
+          {t('auto.components.github.project.slug.dialog.Comments.5f104bf855', 'No comments yet.')}
         </div>
       ) : (
         comments.map((c) => (
@@ -51,50 +54,46 @@ export function CommentsList({
             owner={owner}
             repo={repo}
             comment={c}
+            unsavedEditsRef={unsavedEditsRef}
             onDelete={async () => {
-              const target = getRuntimeTarget(sourceTarget)
-              const args = {
-                owner,
-                repo,
-                ...(host ? { host } : {}),
-                commentId: c.id
-              }
-              const res = target
-                ? await callRuntimeRpc<GitHubProjectMutationResult>(
-                    target,
-                    'github.project.deleteIssueCommentBySlug',
-                    args,
-                    { timeoutMs: 30_000 }
-                  )
-                : await window.api.gh.deleteIssueCommentBySlug(args)
+              const res = await gitHubSlugApiForTarget(sourceTarget)
+                .deleteIssueCommentBySlug({
+                  owner,
+                  repo,
+                  ...(host ? { host } : {}),
+                  commentId: c.id,
+                  wakeWslDistro: true
+                })
+                .catch(rejectedProjectEdit)
               if (!res.ok) {
-                toast.error(res.error.message)
+                toast.error(projectViewErrorMessage(res.error))
                 return
               }
-              onChange(comments.filter((x) => x.id !== c.id))
+              onChange((current) => current.filter((x) => x.id !== c.id))
             }}
             onEdit={async (next) => {
-              const target = getRuntimeTarget(sourceTarget)
-              const args = {
-                owner,
-                repo,
-                ...(host ? { host } : {}),
-                commentId: c.id,
-                body: next
-              }
-              const res = target
-                ? await callRuntimeRpc<GitHubProjectMutationResult>(
-                    target,
-                    'github.project.updateIssueCommentBySlug',
-                    args,
-                    { timeoutMs: 30_000 }
+              let failure: string
+              try {
+                const res = await gitHubSlugApiForTarget(sourceTarget).updateIssueCommentBySlug({
+                  owner,
+                  repo,
+                  ...(host ? { host } : {}),
+                  commentId: c.id,
+                  body: next,
+                  wakeWslDistro: true
+                })
+                if (res.ok) {
+                  onChange((current) =>
+                    current.map((x) => (x.id === c.id ? { ...x, body: next } : x))
                   )
-                : await window.api.gh.updateIssueCommentBySlug(args)
-              if (!res.ok) {
-                toast.error(res.error.message)
-                return
+                  return true
+                }
+                failure = projectViewErrorMessage(res.error)
+              } catch (error) {
+                failure = errorMessage(error)
               }
-              onChange(comments.map((x) => (x.id === c.id ? { ...x, body: next } : x)))
+              toast.error(failure)
+              return false
             }}
           />
         ))
@@ -105,18 +104,23 @@ export function CommentsList({
 
 function CommentRow({
   comment,
+  unsavedEditsRef,
   onDelete,
   onEdit
 }: {
   owner: string
   repo: string
   comment: PRComment
+  unsavedEditsRef: RefObject<number>
   onDelete: () => void | Promise<void>
-  onEdit: (next: string) => void | Promise<void>
+  onEdit: (next: string) => Promise<boolean>
 }): React.JSX.Element {
+  const t = useTranslate()
   const [editing, setEditing] = useState(false)
+  const [saving, setSaving] = useState(false)
   const [draft, setDraft] = useState(comment.body)
-  return (
+  useCountUnsavedEdit(editing && draft !== comment.body, unsavedEditsRef)
+  const card = (
     <div className="rounded border border-border/50 bg-muted/20 p-3">
       <div className="mb-1 flex items-center justify-between text-[11px] text-muted-foreground">
         <span>{comment.author}</span>
@@ -124,15 +128,16 @@ function CommentRow({
           <button
             type="button"
             className="hover:underline"
+            disabled={saving}
             onClick={() => {
               setDraft(comment.body)
               setEditing(true)
             }}
           >
-            {translate('auto.components.github.project.slug.dialog.Comments.8564f58542', 'Edit')}
+            {t('auto.components.github.project.slug.dialog.Comments.8564f58542', 'Edit')}
           </button>
           <button type="button" className="hover:underline" onClick={() => void onDelete()}>
-            {translate('auto.components.github.project.slug.dialog.Comments.463d030ae4', 'Delete')}
+            {t('auto.components.github.project.slug.dialog.Comments.463d030ae4', 'Delete')}
           </button>
         </div>
       </div>
@@ -140,6 +145,11 @@ function CommentRow({
         <div className="flex flex-col gap-2">
           <textarea
             autoFocus
+            disabled={saving}
+            aria-label={t(
+              'auto.components.github.project.slug.dialog.Comments.editCommentLabel',
+              'Edit comment'
+            )}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             className="min-h-[80px] w-full rounded border border-border/50 bg-background p-2 text-sm"
@@ -147,106 +157,108 @@ function CommentRow({
           <div className="flex gap-2">
             <Button
               size="sm"
+              disabled={saving}
               onClick={() => {
-                setEditing(false)
-                void onEdit(draft)
+                setSaving(true)
+                void onEdit(draft).then((saved) => {
+                  setSaving(false)
+                  if (saved) {
+                    setEditing(false)
+                  }
+                })
               }}
             >
-              {translate('auto.components.github.project.slug.dialog.Comments.c3e829b4d9', 'Save')}
+              {t('auto.components.github.project.slug.dialog.Comments.c3e829b4d9', 'Save')}
             </Button>
-            <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
-              {translate(
-                'auto.components.github.project.slug.dialog.Comments.c0e576e96b',
-                'Cancel'
-              )}
+            <Button size="sm" variant="ghost" disabled={saving} onClick={() => setEditing(false)}>
+              {t('auto.components.github.project.slug.dialog.Comments.c0e576e96b', 'Cancel')}
             </Button>
           </div>
         </div>
       ) : (
-        <CommentMarkdown content={comment.body} />
+        <CommentMarkdown content={comment.body} extension={gitHubEmojiMarkdown} />
       )}
     </div>
+  )
+  return (
+    <HiddenCommentFold hiddenReason={comment.hiddenReason} author={comment.author}>
+      {card}
+    </HiddenCommentFold>
   )
 }
 
 export function NewCommentForm({
-  owner,
-  repo,
-  host,
-  number,
+  projectOrigin,
   sourceTarget,
   onAdded
 }: {
-  owner: string
-  repo: string
-  host?: string
-  number: number
+  projectOrigin: GitHubWorkItemProjectOrigin
   sourceTarget: RuntimeClientTarget
   onAdded: (c: PRComment) => void
 }): React.JSX.Element {
-  const [draft, setDraft] = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const canSubmitComment = hasBoundedCommentBodyText(draft)
+  const t = useTranslate()
+  const { owner, repo, host, number, type } = projectOrigin
+  const item = githubWorkItemTargetKey({ repository: projectOrigin, type, number })
+  // Slug requests can use a different GitHub login from a registered repo.
+  const {
+    body: draft,
+    setBody: setDraft,
+    sending: submitting,
+    send
+  } = useUnsentReviewText(
+    savedReviewTextKey(
+      `github-project\0${projectViewSourceScope(sourceTarget)}\0${item}`,
+      'comment'
+    )
+  )
+  const field = useCommentField(draft)
+  const draftLabel = t(
+    'auto.components.github.project.slug.dialog.Comments.1c95937c8b',
+    'Write a comment…'
+  )
   return (
     <div className="flex flex-col gap-2">
       <textarea
+        {...field.props}
         value={draft}
+        disabled={submitting}
         onChange={(e) => setDraft(e.target.value)}
-        placeholder={translate(
-          'auto.components.github.project.slug.dialog.Comments.1c95937c8b',
-          'Write a comment…'
-        )}
-        className="min-h-[80px] w-full rounded border border-border/50 bg-background p-2 text-sm"
+        aria-label={draftLabel}
+        placeholder={draftLabel}
+        className="aria-invalid:ring-1 aria-invalid:ring-destructive aria-invalid:border-destructive min-h-[80px] w-full rounded border border-border/50 bg-background p-2 text-sm"
       />
+      {field.hint}
       <div className="flex justify-end">
         <Button
           size="sm"
-          disabled={!canSubmitComment || submitting}
+          disabled={!field.canSubmit || submitting}
           onClick={async () => {
             const bodyState = getCommentBodySubmitState(draft)
-            if (bodyState.status === 'empty') {
+            if (bodyState.status !== 'ready') {
               return
             }
-            if (bodyState.status === 'too-large-leading-whitespace') {
-              toast.error(
-                translate(
-                  'auto.components.github.project.slug.dialog.Comments.commentTooLarge',
-                  'Comment is too large to submit safely.'
-                )
-              )
-              return
-            }
-            setSubmitting(true)
-            try {
-              const target = getRuntimeTarget(sourceTarget)
-              const args = {
-                owner,
-                repo,
-                ...(host ? { host } : {}),
-                number,
-                body: bodyState.body
-              }
-              const res = target
-                ? await callRuntimeRpc<GitHubProjectCommentMutationResult>(
-                    target,
-                    'github.project.addIssueCommentBySlug',
-                    args,
-                    { timeoutMs: 30_000 }
-                  )
-                : await window.api.gh.addIssueCommentBySlug(args)
+            await send(async () => {
+              const res = await gitHubSlugApiForTarget(sourceTarget)
+                .addIssueCommentBySlug({
+                  owner,
+                  repo,
+                  ...(host ? { host } : {}),
+                  number,
+                  body: bodyState.body,
+                  wakeWslDistro: true
+                })
+                .catch(rejectedProjectEdit)
               if (!res.ok) {
-                toast.error(res.error.message)
-                return
+                toast.error(projectViewErrorMessage(res.error))
+                return false
               }
               onAdded(res.comment)
-              setDraft('')
-            } finally {
-              setSubmitting(false)
-            }
+              return true
+            }).catch((err: unknown) => console.error('Failed to post the comment:', err))
           }}
         >
           <Send className="mr-1 size-3.5" />{' '}
-          {translate('auto.components.github.project.slug.dialog.Comments.fd5cccd138', 'Comment')}
+          {t('auto.components.github.project.slug.dialog.Comments.fd5cccd138', 'Comment')}
         </Button>
       </div>
     </div>

@@ -1,10 +1,21 @@
+/** Back to the previous screen, or Home when a link or pairing left nothing beneath. */
+export function backOrHome(router: {
+  canGoBack: () => boolean
+  back: () => void
+  replace: (href: '/') => void
+}): void {
+  if (router.canGoBack()) {
+    router.back()
+  } else {
+    router.replace('/')
+  }
+}
+
 type HostRouteExitRouter = {
   dismissTo: (href: '/') => void
 }
 
 export function leaveHostRoute(router: HostRouteExitRouter): void {
-  // Why: direct pairing can open /h/:hostId as the root route, and split-view detail history is
-  // not the host/home screen the header is meant to exit to. dismissTo pops to home when it is on
-  // the stack, so the chevron animates back like swipe-back, and replaces when it is not.
+  // Direct pairing may make the host route the root; dismissTo pops home when present or replaces after a cold entry, avoiding split-view detail history.
   router.dismissTo('/')
 }

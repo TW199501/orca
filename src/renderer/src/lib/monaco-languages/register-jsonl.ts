@@ -2,9 +2,9 @@ import type * as Monaco from 'monaco-editor'
 
 type MonacoModule = typeof Monaco
 
-export const JSONL_LANGUAGE_ID = 'jsonl'
+const JSONL_LANGUAGE_ID = 'jsonl'
 
-export const jsonlLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
+const jsonlLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
   brackets: [
     ['{', '}'],
     ['[', ']']
@@ -12,7 +12,8 @@ export const jsonlLanguageConfiguration: Monaco.languages.LanguageConfiguration 
   autoClosingPairs: [
     { open: '{', close: '}' },
     { open: '[', close: ']' },
-    { open: '"', close: '"' }
+    // Why: inside a string `"` is usually an escaped quote, so pairing it would break the record.
+    { open: '"', close: '"', notIn: ['string'] }
   ],
   surroundingPairs: [
     { open: '{', close: '}' },
@@ -21,25 +22,18 @@ export const jsonlLanguageConfiguration: Monaco.languages.LanguageConfiguration 
   ]
 }
 
-// Why: JSONL is one JSON value per line, so we reuse JSON-style Monarch tokens
-// for color but must NOT attach Monaco's JSON language service — whole-document
-// validation would flag every record after line one as unexpected trailing
-// content. This provider is presentation-only: no schema/record validation.
-export const jsonlMonarchLanguage: Monaco.languages.IMonarchLanguage = {
+// Reuse JSON colors without its whole-document language service, which would reject independent JSONL records after the first; no validation is intended.
+const jsonlMonarchLanguage: Monaco.languages.IMonarchLanguage = {
   defaultToken: '',
   tokenPostfix: '.jsonl',
 
   tokenizer: {
     root: [
       { include: '@whitespace' },
-      // Property key vs string value are both quoted; color keys distinctly.
-      [/"(?:[^"\\]|\\.)*"(?=\s*:)/, 'type.identifier'],
-      // Why the lookahead: each JSONL line is an independent value, but Monarch
-      // state survives the line break. Pushing `@string` unconditionally meant
-      // one truncated record (a normal way for a log to end) left every later
-      // record inside the string state, rendering the rest of the file as one
-      // string. Only enter the escape-aware state once a closing quote is known
-      // to be on this line; an unterminated remainder is consumed below instead.
+      // Property key vs string value are both quoted; color keys distinctly. The `.string` segment
+      // lets auto-closing treat a key as a string while themes still match `type.identifier`.
+      [/"(?:[^"\\]|\\.)*"(?=\s*:)/, 'type.identifier.string'],
+      // Enter escape-aware string state only with a same-line closing quote; otherwise truncated records would color every later line as one string.
       [/"(?=(?:[^"\\]|\\.)*")/, 'string', '@string'],
       [/"(?:[^"\\]|\\.)*\\?$/, 'string.invalid'],
       [/[{}[\]]/, '@brackets'],

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { BellRing, Check, Settings, TriangleAlert } from 'lucide-react'
-import type { NotificationDeliveryProbeResult } from '../../../../shared/notification-settings-types'
+import type { NotificationDeliveryProbeResult } from '#shared/notifications/notification-settings-types'
 import { Button } from '@/components/ui/button'
-import { translate } from '@/i18n/i18n'
+import { CollapsePresence } from '@/components/ui/collapse'
+import { useTranslate } from '@/i18n/use-translate'
 
 export type MacNotificationPermissionState =
   | 'checking'
@@ -11,9 +12,7 @@ export type MacNotificationPermissionState =
   | 'blocked'
 
 const MAC_PROBE_POLL_INTERVAL_MS = 2500
-// Why: bounded so an abandoned onboarding tab doesn't probe forever; ~3
-// minutes comfortably covers answering the dialog or flipping the toggle
-// in System Settings.
+// Bound polling to about three minutes so abandoned onboarding cannot probe forever.
 const MAC_PROBE_POLL_MAX_ATTEMPTS = 72
 
 export function resolveMacNotificationPermissionState(
@@ -29,9 +28,7 @@ export function resolveMacNotificationPermissionState(
   if (probeState === 'awaiting-decision') {
     return 'awaiting-permission'
   }
-  // Why: probe-fallback hosts can't tell "unanswered dialog" from "denied" —
-  // a first-ever probe is what makes macOS show the permission dialog, so
-  // its rejection means "unanswered", not "denied".
+  // Fallback probes trigger the first permission dialog; initial nondelivery means unanswered, not denied.
   return promptedBefore ? 'blocked' : 'awaiting-permission'
 }
 
@@ -42,10 +39,7 @@ export function useMacNotificationPermissionState(
     useState<MacNotificationPermissionState | null>(null)
 
   useEffect(() => {
-    // Why: while Orca's own notifications setting is off, the OS permission
-    // is irrelevant — a green "notifications are enabled" card next to a
-    // disabled toggle reads as a contradiction. Hide the card and skip the
-    // readout polling entirely until the setting is back on.
+    // When app notifications are off, hide permission status and skip polling to avoid contradictory enabled feedback.
     if (!enabled) {
       setMacPermissionState(null)
       return
@@ -65,10 +59,7 @@ export function useMacNotificationPermissionState(
             return
           }
           setMacPermissionState(resolveMacNotificationPermissionState(probe.state, promptedBefore))
-          // Why: authoritative readouts are silent, so keep tracking System
-          // Settings live in every state — flipping the toggle updates the
-          // card within a poll. Probe fallbacks flash a banner when delivery
-          // works, so for them polling stops once the card turns green.
+          // Authoritative reads are silent and keep tracking Settings; fallback probes emit banners, so stop after delivery.
           if (probe.authoritative || probe.state !== 'delivered') {
             schedulePoll(promptedBefore)
           }
@@ -85,9 +76,7 @@ export function useMacNotificationPermissionState(
         return
       }
       setMacPermissionState('checking')
-      // Why: `status.requested` is read before the probe stamps it, so a
-      // fresh install (where the check itself pops the macOS dialog) renders
-      // as "answer the dialog" instead of "blocked" on probe-fallback hosts.
+      // Read requested before probing so fresh-install dialogs show awaiting permission instead of blocked.
       const probe = await window.api.notifications.probeDelivery()
       if (cancelled) {
         return
@@ -114,55 +103,48 @@ export function MacNotificationPermissionCard({
   state
 }: {
   state: MacNotificationPermissionState | null
-}): React.JSX.Element | null {
-  if (state === 'checking') {
-    return (
-      <section className="rounded-lg border border-border px-4 py-3.5 text-[13px] text-muted-foreground">
-        {translate(
+}): React.JSX.Element {
+  const t = useTranslate()
+  const card =
+    state === 'checking' ? (
+      <section className="flex min-h-[76px] items-center rounded-lg border border-border px-4 py-3.5 text-[13px] text-muted-foreground">
+        {t(
           'auto.components.onboarding.NotificationStep.56b836215c',
           'Checking notification permission…'
         )}
       </section>
-    )
-  }
-
-  if (state === 'enabled') {
-    return (
-      <section className="flex items-start gap-3 rounded-lg border border-border px-4 py-3.5">
-        <Check className="mt-0.5 size-4 shrink-0 text-foreground" />
+    ) : state === 'enabled' ? (
+      <section className="flex min-h-[76px] items-center gap-3 rounded-lg border border-border px-4 py-3.5">
+        <Check className="size-4 shrink-0 text-foreground" />
         <div className="min-w-0 space-y-0.5">
           <div className="text-sm font-medium text-foreground">
-            {translate(
+            {t(
               'auto.components.onboarding.NotificationStep.fd84d3e9b8',
               'Notifications are enabled'
             )}
           </div>
           <p className="text-[13px] leading-relaxed text-muted-foreground">
-            {translate(
+            {t(
               'auto.components.onboarding.NotificationStep.4f7bce5644',
               'macOS will alert you when agents finish or terminals need attention.'
             )}
           </p>
         </div>
       </section>
-    )
-  }
-
-  if (state === 'awaiting-permission') {
-    return (
-      <section className="rounded-lg border border-border px-4 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+    ) : state === 'awaiting-permission' ? (
+      <section className="flex min-h-[76px] items-center rounded-lg border border-border px-4 py-3.5">
+        <div className="flex w-full flex-wrap items-center justify-between gap-4">
           <div className="flex min-w-0 items-start gap-3">
             <BellRing className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
             <div className="min-w-0 space-y-0.5">
               <div className="text-sm font-medium text-foreground">
-                {translate(
+                {t(
                   'auto.components.onboarding.NotificationStep.95d99b52fa',
                   'Allow notifications for Orca'
                 )}
               </div>
               <p className="max-w-[58ch] text-[13px] leading-relaxed text-muted-foreground">
-                {translate(
+                {t(
                   'auto.components.onboarding.mac.notification.permission.card.f696515944',
                   'Click Allow in the macOS dialog.'
                 )}
@@ -177,31 +159,27 @@ export function MacNotificationPermissionCard({
             onClick={() => void window.api.notifications.openSystemSettings()}
           >
             <Settings className="size-3.5" />
-            {translate(
-              'auto.components.onboarding.NotificationStep.4f6a1da718',
-              'Open System Settings'
-            )}
+            {t('auto.components.onboarding.NotificationStep.4f6a1da718', 'Open System Settings')}
           </Button>
         </div>
       </section>
-    )
-  }
-
-  if (state === 'blocked') {
-    return (
-      <section role="alert" className="rounded-lg border border-status-warning-border px-4 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+    ) : state === 'blocked' ? (
+      <section
+        role="alert"
+        className="flex min-h-[76px] items-center rounded-lg border border-status-warning-border px-4 py-3.5"
+      >
+        <div className="flex w-full flex-wrap items-center justify-between gap-4">
           <div className="flex min-w-0 items-start gap-3">
             <TriangleAlert className="mt-0.5 size-4 shrink-0 text-status-warning" />
             <div className="min-w-0 space-y-0.5">
               <div className="text-sm font-medium text-foreground">
-                {translate(
+                {t(
                   'auto.components.onboarding.NotificationStep.90b5d2e363',
                   'macOS is not delivering Orca notifications'
                 )}
               </div>
               <p className="max-w-[58ch] text-[13px] leading-relaxed text-muted-foreground">
-                {translate(
+                {t(
                   'auto.components.onboarding.mac.notification.permission.card.721d2bedb6',
                   'Turn on Allow notifications for Orca in System Settings.'
                 )}
@@ -215,15 +193,15 @@ export function MacNotificationPermissionCard({
             onClick={() => void window.api.notifications.openSystemSettings()}
           >
             <Settings className="size-3.5" />
-            {translate(
-              'auto.components.onboarding.NotificationStep.4f6a1da718',
-              'Open System Settings'
-            )}
+            {t('auto.components.onboarding.NotificationStep.4f6a1da718', 'Open System Settings')}
           </Button>
         </div>
       </section>
-    )
-  }
+    ) : null
 
-  return null
+  return (
+    <CollapsePresence value={card} className="data-[state=closed]:!mb-0">
+      {(shown) => shown}
+    </CollapsePresence>
+  )
 }

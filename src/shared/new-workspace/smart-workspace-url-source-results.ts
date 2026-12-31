@@ -1,7 +1,7 @@
-import { parseGitHubIssueOrPRLink, type GitHubIssueOrPRLink } from '../github/links'
-import { githubRepoIdentityKey } from '../github/repository-identity-key'
-import type { GitHubWorkItem } from '../github/work-item-types'
-import type { GitLabWorkItem } from '../gitlab-types'
+import { parseGitHubIssueOrPRLink, type GitHubIssueOrPRLink } from '../github/repositories/links'
+import { githubRepoIdentityKey } from '../github/repositories/repository-identity-key'
+import type { GitHubWorkItem } from '../github/work-items/work-item-types'
+import type { GitLabWorkItem } from '../gitlab/gitlab-types'
 import type { LinearIssue } from '../linear/issue-types'
 import { parseGitLabIssueOrMRLink } from './gitlab-links'
 import {
@@ -20,7 +20,7 @@ type SmartWorkspaceUrlSourceMode =
   | 'jira'
   | 'text'
 
-export type SmartWorkspaceUrlSourceRow =
+type SmartWorkspaceUrlSourceRow =
   | { kind: 'use-name'; value: 'use-name'; name: string }
   | { kind: 'github'; value: string; item: GitHubWorkItem }
   | { kind: 'gitlab'; value: string; item: GitLabWorkItem }

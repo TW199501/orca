@@ -1,168 +1,47 @@
 // @vitest-environment happy-dom
+import { beforeEach, expect, it, vi } from 'vitest'
+import { createWebOnboardingApi } from '@/web/preload-api/app/web-onboarding-api'
+import { getDefaultOnboardingState } from '#shared/onboarding/onboarding-defaults'
+import { markOnboardingProjectAdded } from '@/store/onboarding/onboarding-project-checklist'
+import { showOnboardingFromRenderer } from './show-onboarding-event'
+import { persistStep } from './use-onboarding-flow-persistence'
 
-import { createElement, useEffect, act } from 'react'
-import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getDefaultOnboardingState } from '../../../../shared/onboarding-defaults'
-import type { OnboardingState } from '../../../../shared/onboarding-state-types'
+vi.mock('@/diagnostics/telemetry/telemetry', () => ({ track: vi.fn() }))
 
-const trackMock = vi.hoisted(() => vi.fn())
+const KEY = 'orca.web.onboarding.v1'
+const saved = () => JSON.parse(localStorage.getItem(KEY)!)
+// One API instance stands for one tab; localStorage is shared.
+const newTab = () => createWebOnboardingApi().onboarding!
+const enter = (tab: ReturnType<typeof newTab>) => vi.stubGlobal('api', { onboarding: tab })
 
-vi.mock('@/lib/telemetry', () => ({
-  track: trackMock
-}))
+beforeEach(() => localStorage.clear())
 
-import {
-  buildCompletedOnboardingNotificationSettings,
-  buildOnboardingDismissedPayload,
-  useCloseWith,
-  type DismissedExtras,
-  trackOnboardingDismissed
-} from './use-onboarding-flow-persistence'
-import type { StepNumber } from './use-onboarding-flow-types'
+it("keeps a tab open and another tab's saved ending unchanged", async () => {
+  const [a, b] = [newTab(), newTab()]
+  enter(a)
+  await showOnboardingFromRenderer()
+  enter(b)
+  await showOnboardingFromRenderer()
+  await markOnboardingProjectAdded('addedRepo')
+  const ending = { closedAt: 2000, outcome: 'completed', lastCompletedStep: 5 } as const
+  await b.update({ ...ending, checklist: { dismissed: false } })
 
-type CloseWithCallback = (
-  outcome: 'completed' | 'dismissed',
-  lastStepReached: StepNumber,
-  completedPath?: 'add_project_modal',
-  dismissedExtras?: DismissedExtras
-) => Promise<boolean>
+  enter(a)
+  expect((await persistStep(2)).closedAt).toBeNull()
+  expect(saved()).toMatchObject({ ...ending, checklist: { addedRepo: true, dismissed: false } })
+  await persistStep(1, true)
+  await markOnboardingProjectAdded('addedFolder')
+  const facts = { addedRepo: true, addedFolder: true, choseAgent: true, dismissed: false }
+  expect(saved()).toMatchObject({ ...ending, checklist: facts })
+})
 
-const probeStartTime = Date.now()
-
-function makeOnboardingState(): OnboardingState {
-  return {
-    ...getDefaultOnboardingState(),
-    closedAt: Date.now(),
-    outcome: 'completed',
-    lastCompletedStep: 5
-  }
-}
-
-function setApi(api: {
-  onboarding: { update: ReturnType<typeof vi.fn> }
-  starNag: { onboardingCompleted: ReturnType<typeof vi.fn> }
-}): void {
-  ;(window as unknown as { api: typeof api }).api = api
-}
-
-function CloseWithProbe(props: { onReady: (closeWith: CloseWithCallback) => void }): null {
-  const closeWith = useCloseWith({
-    onOnboardingChange: vi.fn(),
-    startTimeRef: { current: probeStartTime },
-    setError: vi.fn()
-  })
-  useEffect(() => props.onReady(closeWith), [closeWith, props])
-  return null
-}
-
-function renderCloseWithProbe(onReady: (closeWith: CloseWithCallback) => void): {
-  root: Root
-  container: HTMLDivElement
-} {
-  const container = document.createElement('div')
-  document.body.appendChild(container)
-  const root = createRoot(container)
-  act(() => root.render(createElement(CloseWithProbe, { onReady })))
-  return { root, container }
-}
-
-describe('onboarding flow persistence', () => {
-  let root: Root | null = null
-  let container: HTMLDivElement | null = null
-
-  beforeEach(() => {
-    vi.useFakeTimers()
-    trackMock.mockClear()
-    setApi({
-      onboarding: { update: vi.fn().mockResolvedValue(makeOnboardingState()) },
-      starNag: { onboardingCompleted: vi.fn().mockResolvedValue(undefined) }
-    })
-  })
-
-  afterEach(() => {
-    if (root) {
-      act(() => root?.unmount())
-    }
-    container?.remove()
-    root = null
-    container = null
-    vi.useRealTimers()
-  })
-
-  it('builds dismissed telemetry with the triggering advance path', () => {
-    expect(
-      buildOnboardingDismissedPayload(3, {
-        durationMs: 250,
-        advancedVia: 'keyboard'
-      })
-    ).toEqual({
-      last_step: 3,
-      duration_ms: 250,
-      advanced_via: 'keyboard'
-    })
-  })
-
-  it('tracks dismissed onboarding telemetry with the triggering advance path', () => {
-    trackOnboardingDismissed(3, {
-      durationMs: 250,
-      advancedVia: 'keyboard'
-    })
-
-    expect(trackMock).toHaveBeenCalledWith('onboarding_dismissed', {
-      last_step: 3,
-      duration_ms: 250,
-      advanced_via: 'keyboard'
-    })
-  })
-
-  it('preserves explicit focus notification suppression when completing onboarding', () => {
-    const notifications = buildCompletedOnboardingNotificationSettings({
-      enabled: false,
-      agentTaskComplete: false,
-      terminalBell: false,
-      suppressWhenFocused: false,
-      customSoundId: 'two-tone',
-      customSoundPath: null,
-      customSoundVolume: 60,
-      mutedNotificationSourceIds: []
-    })
-
-    expect(notifications).toEqual({
-      enabled: true,
-      agentTaskComplete: true,
-      terminalBell: true,
-      suppressWhenFocused: false,
-      customSoundId: 'two-tone',
-      customSoundPath: null,
-      customSoundVolume: 60,
-      mutedNotificationSourceIds: []
-    })
-  })
-
-  it('schedules the star toast after every completed close path', async () => {
-    let closeWith: CloseWithCallback | null = null
-    ;({ root, container } = renderCloseWithProbe((callback) => {
-      closeWith = callback
-    }))
-
-    await act(async () => {
-      await closeWith?.('completed', 5)
-    })
-
-    const api = (
-      window as unknown as {
-        api: {
-          starNag: { onboardingCompleted: ReturnType<typeof vi.fn> }
-        }
-      }
-    ).api
-    expect(api.starNag.onboardingCompleted).not.toHaveBeenCalled()
-
-    act(() => {
-      vi.advanceTimersByTime(0)
-    })
-
-    expect(api.starNag.onboardingCompleted).toHaveBeenCalledTimes(1)
+it('closes a record an older build left open', async () => {
+  localStorage.setItem(KEY, JSON.stringify(getDefaultOnboardingState()))
+  enter(newTab())
+  await markOnboardingProjectAdded('addedRepo')
+  expect(saved()).toMatchObject({
+    closedAt: expect.any(Number),
+    outcome: 'dismissed',
+    checklist: { addedRepo: true, dismissed: true }
   })
 })

@@ -1,4 +1,4 @@
-import { z } from 'zod'
+import * as z from 'zod'
 import type { AppUpdateCheckResult, AppUpdateSource } from './app-update-source'
 import { isNewerReleaseVersion } from './app-update-source'
 
@@ -9,17 +9,14 @@ type Fetch = typeof fetch
 const lookupSchema = z.looseObject({ results: z.array(z.unknown()) })
 const listingSchema = z.looseObject({ version: z.string(), trackViewUrl: z.string() })
 
-/**
- * The store listing's version and page. TestFlight installs have no receipt signal without a new
- * dependency; they stay quiet because their build is at or ahead of the store's version.
- */
-export function parseAppStoreLookup(reply: unknown): { version: string; url: string } | null {
+// No TestFlight receipt dependency: builds at/ahead of App Store version remain quiet.
+function parseAppStoreLookup(reply: unknown): { version: string; url: string } | null {
   const lookup = lookupSchema.safeParse(reply)
   const listing = listingSchema.safeParse(lookup.success ? lookup.data.results[0] : null)
   return listing.success ? { version: listing.data.version, url: listing.data.trackViewUrl } : null
 }
 
-export function createAppStoreUpdateSource(fetchImpl: Fetch): AppUpdateSource {
+function createAppStoreUpdateSource(fetchImpl: Fetch): AppUpdateSource {
   return {
     async check(installedVersion, signal): Promise<AppUpdateCheckResult> {
       const reply = await fetchImpl(LOOKUP_URL, { signal })

@@ -1,18 +1,14 @@
-import { useState, useCallback, useEffect, type ReactNode } from 'react'
-import { AppState, View, Text, StyleSheet, Pressable, Switch, ScrollView } from 'react-native'
-import { useSafeAreaInsets } from 'react-native-safe-area-context'
-import { useFocusEffect } from 'expo-router'
+import { useState, useCallback, useRef, type ReactNode } from 'react'
+import { useAppReturn } from '../navigation/use-app-return'
+import { useAppScreenFocus } from '../navigation/use-app-screen-focus'
 import type { NotificationSettingsOperations } from './notification-settings-operations'
-import { ChevronLeft } from 'lucide-react-native'
-import { colors, spacing, typography } from '../theme/mobile-theme'
-import type { NotificationPermissionState } from '../notifications/notification-permissions'
-
-const DEFAULT_PERMISSION_STATE: NotificationPermissionState = {
-  granted: false,
-  status: 'undetermined',
-  canAskAgain: true,
-  authorizationReflectsUserChoice: false
-}
+import { ListRow } from '../components/list/ListGroup'
+import type { NotificationPermissionState } from '../notifications/delivery-policy/notification-permissions'
+import { useMobileTranslation } from '../i18n/use-mobile-translation'
+import { MobileSwitch } from '../components/controls/MobileSwitch'
+import { Presence } from '../components/motion/AutoHeight'
+import { triggerError } from '../platform/haptics/haptics'
+import { SettingsNote, SettingsScreen, SettingsSection } from './settings-screen-frame'
 
 export default function NotificationsScreen({
   operations,
@@ -25,188 +21,161 @@ export default function NotificationsScreen({
   description?: string
   children?: (enabled: boolean) => ReactNode
 }) {
-  const insets = useSafeAreaInsets()
-  const [saving, setSaving] = useState(false)
+  const t = useMobileTranslation()
+  const savingRef = useRef(false)
+  const requestRevision = useRef(0)
   const [error, setError] = useState<string | null>(null)
-  const [pushEnabled, setPushEnabled] = useState(false)
-  const [permissionState, setPermissionState] = useState(DEFAULT_PERMISSION_STATE)
+  // Null until read: a switch drawn off that then turns itself on says alerts were off.
+  const [stored, setStored] = useState<{
+    enabled: boolean
+    permission: NotificationPermissionState
+  } | null>(null)
+  // The answer being asked for; the switch shows it before the permission prompt and the save.
+  const [asked, setAsked] = useState<boolean | null>(null)
+  const wanted = useRef(false)
 
   const refreshSettings = useCallback(async () => {
-    const [enabled, permission] = await Promise.all([
-      operations.preference(),
-      operations.permission()
-    ])
-    setPushEnabled(enabled.enabled)
-    setPermissionState(permission)
-    setError(null)
-  }, [operations])
+    if (savingRef.current) {
+      return
+    }
+    const revision = ++requestRevision.current
+    try {
+      const [enabled, permission] = await Promise.all([
+        operations.preference(),
+        operations.permission()
+      ])
+      if (revision === requestRevision.current) {
+        setStored({ enabled: enabled.enabled, permission })
+        setError(null)
+      }
+    } catch {
+      if (revision === requestRevision.current) {
+        setError(
+          t(
+            'settings.notificationSettingsScreen.loadFailed',
+            'Could not load notification settings. Try again.'
+          )
+        )
+      }
+    }
+  }, [operations, t])
 
-  useFocusEffect(
+  useAppScreenFocus(
     useCallback(() => {
-      void refreshSettings().catch(() =>
-        setError('Could not load notification settings. Try again.')
-      )
+      void refreshSettings()
+      return () => {
+        requestRevision.current += 1
+      }
     }, [refreshSettings])
   )
 
-  useEffect(() => {
-    const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        void refreshSettings().catch(() =>
-          setError('Could not load notification settings. Try again.')
-        )
-      }
-    })
-    return () => subscription.remove()
-  }, [refreshSettings])
+  useAppReturn(refreshSettings)
 
   const togglePush = async (value: boolean) => {
+    wanted.current = value
+    setAsked(value)
     setError(null)
-    setSaving(true)
+    if (savingRef.current) {
+      return
+    }
+    savingRef.current = true
+    requestRevision.current += 1
     try {
-      const permission = await operations.permission(value)
-      setPermissionState(permission)
-      const saved = await operations.preference(value && permission.granted)
-      setPushEnabled(saved.enabled)
+      let next: boolean
+      do {
+        next = wanted.current
+        const permission = await operations.permission(next)
+        setStored((held) => held && { ...held, permission })
+        const saved = await operations.preference(next && permission.granted)
+        setStored({ enabled: saved.enabled, permission })
+      } while (wanted.current !== next)
     } catch {
-      setError('Could not save notification settings. Try again.')
+      triggerError()
+      setError(
+        t(
+          'settings.notificationSettingsScreen.saveFailed',
+          'Could not save notification settings. Try again.'
+        )
+      )
     } finally {
-      setSaving(false)
+      savingRef.current = false
+      setAsked(null)
     }
   }
 
-  const switchEnabled = pushEnabled && permissionState.granted
-  const notificationsBlocked = permissionState.status === 'denied'
+  const switchEnabled = asked ?? (stored !== null && stored.enabled && stored.permission.granted)
+  const readFailed = stored === null && error !== null
+  const notificationsBlocked = stored?.permission.status === 'denied'
   const hint = notificationsBlocked
-    ? 'Notifications are disabled in system settings.'
+    ? t(
+        'settings.notificationSettingsScreen.notificationsBlocked',
+        'Notifications are disabled in system settings.'
+      )
     : (description ??
-      'Get notified on this device when an agent needs your input or finishes a task.')
+      t(
+        'settings.notificationSettingsScreen.description',
+        'Get notified on this device when an agent needs your input or finishes a task.'
+      ))
+
+  const openSystemSettings = () =>
+    void operations
+      .openSettings()
+      .catch(() =>
+        setError(
+          t(
+            'settings.notificationSettingsScreen.openSettingsFailed',
+            'Could not open system settings. Try again.'
+          )
+        )
+      )
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={{
-        paddingTop: insets.top + spacing.sm,
-        paddingBottom: insets.bottom + spacing.xl
-      }}
+    <SettingsScreen
+      title={t('settings.notificationSettingsScreen.title', 'Notifications')}
+      onBack={onBack}
     >
-      <View style={styles.topRow}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Back"
-          style={styles.backButton}
-          onPress={onBack}
-        >
-          <ChevronLeft size={22} color={colors.textSecondary} />
-        </Pressable>
-        <Text style={styles.heading}>Notifications</Text>
-      </View>
-
-      {error && (
-        <Text accessibilityRole="alert" style={styles.hint}>
-          {error}
-        </Text>
-      )}
-      <View style={styles.section}>
-        <View style={styles.row}>
-          <Text style={styles.rowLabel}>Enable notifications</Text>
-          <Switch
-            value={switchEnabled}
-            testID="notification-enabled"
-            accessibilityLabel="Enable notifications"
-            disabled={notificationsBlocked || saving}
-            onValueChange={(v) => void togglePush(v)}
-            trackColor={{ false: colors.bgRaised, true: colors.textSecondary }}
-            thumbColor={colors.textPrimary}
-          />
-        </View>
-        <Text style={styles.hint}>{hint}</Text>
-        {notificationsBlocked && (
-          <Pressable
-            style={({ pressed }) => [
-              styles.settingsButton,
-              pressed && styles.settingsButtonPressed
-            ]}
+      <SettingsSection
+        first
+        footer={
+          <>
+            <SettingsNote>{hint}</SettingsNote>
+            <Presence>{error ? <SettingsNote error>{error}</SettingsNote> : null}</Presence>
+          </>
+        }
+      >
+        <ListRow
+          key="enabled"
+          title={t(
+            'settings.notificationSettingsScreen.enableNotifications',
+            'Enable notifications'
+          )}
+          accessory={
+            stored ? (
+              <MobileSwitch
+                value={switchEnabled}
+                testID="notification-enabled"
+                accessibilityLabel={t(
+                  'settings.notificationSettingsScreen.enableNotifications',
+                  'Enable notifications'
+                )}
+                disabled={notificationsBlocked}
+                onValueChange={(v) => void togglePush(v)}
+              />
+            ) : undefined
+          }
+          value={readFailed ? t('common.retry', 'Retry') : undefined}
+          onPress={readFailed ? () => void refreshSettings() : undefined}
+        />
+        {notificationsBlocked ? (
+          <ListRow
+            key="systemSettings"
+            title={t('settings.notificationSettingsScreen.openSettings', 'Open Settings')}
             testID="notification-system-settings"
-            onPress={() =>
-              void operations
-                .openSettings()
-                .catch(() => setError('Could not open system settings. Try again.'))
-            }
-          >
-            <Text style={styles.settingsButtonText}>Open Settings</Text>
-          </Pressable>
-        )}
-      </View>
-      {children?.(switchEnabled && !saving)}
-    </ScrollView>
+            onPress={openSystemSettings}
+          />
+        ) : null}
+      </SettingsSection>
+      {stored || error ? children?.(switchEnabled) : null}
+    </SettingsScreen>
   )
 }
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.bgBase,
-    padding: spacing.lg
-  },
-  topRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: spacing.xl
-  },
-  backButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: spacing.sm
-  },
-  heading: {
-    fontSize: 20,
-    fontWeight: '700',
-    color: colors.textPrimary
-  },
-  section: {
-    backgroundColor: colors.bgPanel,
-    borderRadius: 12,
-    overflow: 'hidden'
-  },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm + 2,
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.md + 2
-  },
-  rowLabel: {
-    flex: 1,
-    fontSize: typography.bodySize,
-    fontWeight: '500',
-    color: colors.textPrimary
-  },
-  hint: {
-    fontSize: typography.metaSize,
-    color: colors.textMuted,
-    lineHeight: 18,
-    paddingHorizontal: spacing.md + 2,
-    paddingBottom: spacing.md
-  },
-  settingsButton: {
-    alignSelf: 'flex-start',
-    marginHorizontal: spacing.md + 2,
-    marginBottom: spacing.md,
-    paddingVertical: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    borderRadius: 8,
-    backgroundColor: colors.bgRaised
-  },
-  settingsButtonPressed: {
-    opacity: 0.6
-  },
-  settingsButtonText: {
-    color: colors.textPrimary,
-    fontSize: typography.metaSize,
-    fontWeight: '600'
-  }
-})

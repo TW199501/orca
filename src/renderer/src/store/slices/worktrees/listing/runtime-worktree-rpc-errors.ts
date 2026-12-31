@@ -1,8 +1,4 @@
-import { hasRuntimeRpcErrorCode, RuntimeRpcCallError } from '../../../../runtime/runtime-rpc-result'
-
-export function isRuntimeMethodNotFoundError(error: unknown): boolean {
-  return error instanceof RuntimeRpcCallError && error.code === 'method_not_found'
-}
+import { hasRuntimeRpcErrorCode } from '#shared/remote-runtime/rpc/runtime-rpc-error-code'
 
 export function isRuntimeSelectorNotFoundError(error: unknown): boolean {
   return hasRuntimeRpcErrorCode(error, 'selector_not_found')

@@ -1,36 +1,28 @@
 import { forwardRef } from 'react'
-import type { ClaudeUsageSummary } from '../../../../shared/claude-usage-types'
-import type { CodexUsageSummary } from '../../../../shared/codex-usage-types'
-import {
-  BackgroundGlows,
-  CardFooter,
-  formatCost,
-  formatDateRange,
-  formatTokens,
-  getDailySegments,
-  getDailyTotal,
-  getLegendItems,
-  OrcaLogo,
-  RANGE_LABELS
-} from './share-card-utils'
-import type { ClaudeShareData, CodexShareData } from './share-card-utils'
-import { translate } from '@/i18n/i18n'
+import type { ClaudeUsageSummary } from '#shared/agent-usage/analytics/claude-usage-types'
+import type { CodexUsageSummary } from '#shared/agent-usage/analytics/codex-usage-types'
+import { BackgroundGlows, OrcaLogo } from './ShareCardArtwork'
+import { ShareCardFooter } from './ShareCardFooter'
+import type { ClaudeShareData, CodexShareData } from './share-card-data'
+import { getDailySegments, getLegendItems } from './share-card-daily-segments'
+import { formatDateRange, RANGE_LABELS } from './share-card-date-range'
+import { formatCost, formatTokens } from './usage-formatters'
+import { getTotalTokens } from './usage-token-total'
+import { useIntlLocale, useTranslate } from '@/i18n/use-translate'
 
 export type ShareUsageCardProps = (ClaudeShareData | CodexShareData) & {
   range: string
 }
 
-// Why: html-to-image uses SVG foreignObject which handles modern CSS fine,
-// but inline styles are kept for portability and to avoid Tailwind class stripping.
+// Keep styles inline for portable image capture without depending on retained Tailwind classes.
 export const ShareUsageCard = forwardRef<HTMLDivElement, ShareUsageCardProps>(
   function ShareUsageCard(props, ref) {
+    const t = useTranslate()
+    const intlLocale = useIntlLocale()
     const { provider, summary, daily, range } = props
     const slicedDaily = daily.slice(-10)
 
-    const totalTokens =
-      provider === 'claude'
-        ? summary.inputTokens + summary.outputTokens
-        : (summary as CodexUsageSummary).totalTokens
+    const totalTokens = getTotalTokens(summary)
 
     const topModel =
       provider === 'claude'
@@ -45,11 +37,11 @@ export const ShareUsageCard = forwardRef<HTMLDivElement, ShareUsageCardProps>(
     const turnsOrEvents =
       provider === 'claude'
         ? {
-            label: translate('auto.components.stats.ShareUsageCard.6adac63cfe', 'turns'),
+            label: t('auto.components.stats.ShareUsageCard.6adac63cfe', 'turns'),
             count: (summary as ClaudeUsageSummary).turns
           }
         : {
-            label: translate('auto.components.stats.ShareUsageCard.960324e9b8', 'events'),
+            label: t('auto.components.stats.ShareUsageCard.960324e9b8', 'events'),
             count: (summary as CodexUsageSummary).events
           }
 
@@ -77,7 +69,7 @@ export const ShareUsageCard = forwardRef<HTMLDivElement, ShareUsageCardProps>(
         <div
           style={{ fontSize: 11, color: '#555', position: 'relative', zIndex: 1, marginBottom: 16 }}
         >
-          {formatDateRange(range)}
+          {formatDateRange(range, intlLocale, t)}
         </div>
 
         <StatsGrid summary={summary} totalTokens={totalTokens} topModel={topModel} />
@@ -89,13 +81,14 @@ export const ShareUsageCard = forwardRef<HTMLDivElement, ShareUsageCardProps>(
           <Legend provider={provider} />
         </div>
 
-        <CardFooter summary={summary} />
+        <ShareCardFooter summary={summary} />
       </div>
     )
   }
 )
 
 function CardHeader(props: { providerLabel: string; range: string }): React.JSX.Element {
+  const t = useTranslate()
   return (
     <div
       style={{
@@ -112,11 +105,10 @@ function CardHeader(props: { providerLabel: string; range: string }): React.JSX.
         </div>
         <div style={{ display: 'inline-block', verticalAlign: 'middle', marginLeft: 10 }}>
           <div style={{ fontSize: 14, fontWeight: 600, color: '#fafafa', lineHeight: 1.2 }}>
-            {translate('auto.components.stats.ShareUsageCard.0eb31e79ee', 'Orca IDE')}
+            {t('auto.components.stats.ShareUsageCard.0eb31e79ee', 'Orca IDE')}
           </div>
           <div style={{ fontSize: 10, color: '#555', letterSpacing: 0.3 }}>
-            {props.providerLabel}{' '}
-            {translate('auto.components.stats.ShareUsageCard.da62578d9d', 'Usage')}
+            {props.providerLabel} {t('auto.components.stats.ShareUsageCard.da62578d9d', 'Usage')}
           </div>
         </div>
       </div>
@@ -144,18 +136,20 @@ function StatsGrid(props: {
   totalTokens: number
   topModel: string
 }): React.JSX.Element {
+  const t = useTranslate()
+  const intlLocale = useIntlLocale()
   const cards = [
     {
-      value: formatCost(props.summary.estimatedCostUsd ?? null),
-      label: translate('auto.components.stats.ShareUsageCard.beb6f24f37', 'Est. cost'),
+      value: formatCost(props.summary.estimatedCostUsd ?? null, intlLocale),
+      label: t('auto.components.stats.ShareUsageCard.beb6f24f37', 'Est. cost'),
       bg: 'rgba(20, 71, 230, 0.1)',
       border: '1px solid rgba(20, 71, 230, 0.2)',
       valueColor: '#93b4ff',
       valueFontSize: 16
     },
     {
-      value: formatTokens(props.totalTokens),
-      label: translate('auto.components.stats.ShareUsageCard.2d9eb39264', 'Total tokens'),
+      value: formatTokens(props.totalTokens, intlLocale),
+      label: t('auto.components.stats.ShareUsageCard.2d9eb39264', 'Total tokens'),
       bg: 'rgba(255, 255, 255, 0.04)',
       border: '1px solid rgba(255, 255, 255, 0.06)',
       valueColor: '#fafafa',
@@ -163,7 +157,7 @@ function StatsGrid(props: {
     },
     {
       value: props.topModel,
-      label: translate('auto.components.stats.ShareUsageCard.b760c0b622', 'Top model'),
+      label: t('auto.components.stats.ShareUsageCard.b760c0b622', 'Top model'),
       bg: 'rgba(255, 255, 255, 0.04)',
       border: '1px solid rgba(255, 255, 255, 0.06)',
       valueColor: '#fafafa',
@@ -215,6 +209,7 @@ function ChartHeader(props: {
   sessions: number
   turnsOrEvents: { label: string; count: number }
 }): React.JSX.Element {
+  const t = useTranslate()
   return (
     <div style={{ display: 'table', width: '100%', marginBottom: 10 }}>
       <div style={{ display: 'table-cell', verticalAlign: 'bottom' }}>
@@ -227,13 +222,12 @@ function ChartHeader(props: {
             textTransform: 'uppercase' as const
           }}
         >
-          {translate('auto.components.stats.ShareUsageCard.66c83284cf', 'Daily tokens')}
+          {t('auto.components.stats.ShareUsageCard.66c83284cf', 'Daily tokens')}
         </span>
       </div>
       <div style={{ display: 'table-cell', verticalAlign: 'bottom', textAlign: 'right' }}>
         <span style={{ fontSize: 10, color: '#444' }}>
-          {props.sessions}{' '}
-          {translate('auto.components.stats.ShareUsageCard.4a4c6c79a3', 'sessions ·')}{' '}
+          {props.sessions} {t('auto.components.stats.ShareUsageCard.4a4c6c79a3', 'sessions ·')}{' '}
           {props.turnsOrEvents.count} {props.turnsOrEvents.label}
         </span>
       </div>
@@ -244,6 +238,7 @@ function ChartHeader(props: {
 function DailyChart(props: {
   slicedDaily: Parameters<typeof getDailySegments>[0][]
 }): React.JSX.Element {
+  const intlLocale = useIntlLocale()
   const CHART_H = 120
   const maxSegSum = Math.max(
     1,
@@ -269,7 +264,7 @@ function DailyChart(props: {
                 key={entry.day}
                 style={{ textAlign: 'center', padding: '0 3px', fontSize: 8, color: '#444' }}
               >
-                {formatTokens(getDailyTotal(entry))}
+                {formatTokens(getTotalTokens(entry), intlLocale)}
               </td>
             ))}
           </tr>
@@ -337,9 +332,10 @@ function DayLabels(props: { slicedDaily: { day: string }[] }): React.JSX.Element
 }
 
 function Legend(props: { provider: 'claude' | 'codex' }): React.JSX.Element {
+  const t = useTranslate()
   return (
     <div style={{ marginTop: 10 }}>
-      {getLegendItems(props.provider).map((item, i) => (
+      {getLegendItems(props.provider, t).map((item, i) => (
         <span
           key={item.label}
           style={{

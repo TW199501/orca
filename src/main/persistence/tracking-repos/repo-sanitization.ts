@@ -1,59 +1,55 @@
-import type { RepoProjectHostSetupMethod } from '../../../shared/project-types'
-import type { Repo } from '../../../shared/repo-types'
-import type { GitRemoteIdentity } from '../../../shared/git-remote-identity'
-import { normalizeRepoBadgeColor } from '../../../shared/repo-badge-color'
-import { sanitizeRepoIcon } from '../../../shared/repo-icon'
-import { normalizeGhAccountBinding } from '../../../shared/github/account-binding'
-import type { GhAccountBinding } from '../../../shared/github/account-binding'
+import { homedir } from 'node:os'
+import { getRepoSshConnectionId } from '#shared/execution-host/execution-host'
+import type { RepoProjectHostSetupMethod } from '#shared/project/project-types'
+import { FORK_SYNC_MODES, type Repo } from '#shared/repository/repo-types'
 import {
-  normalizeCustomWorktreeVisibilitySources,
-  normalizeWorktreeVisibilitySourcePreferences
-} from '../../../shared/worktree/visibility-sources'
+  dropUnless,
+  REPO_UPDATE_CHECKS,
+  type RepoUpdate
+} from '#shared/rpc-contract/projects/repo-update'
+import type { HookSettingsChange } from '#shared/workspace-setup/orca-yaml-hook-types'
+import type { GitRemoteIdentity } from '#shared/git/remotes/git-remote-identity'
+import { expandLeadingHomePath } from '../../filesystem/home-path-expansion'
 
-export function sanitizeRepoUpstream(value: unknown): Repo['upstream'] | undefined {
-  if (value === undefined) {
-    return undefined
-  }
-  if (value === null) {
-    return null
-  }
-  if (!value || typeof value !== 'object') {
-    return undefined
-  }
-  const candidate = value as { owner?: unknown; repo?: unknown; host?: unknown }
-  const owner = typeof candidate.owner === 'string' ? candidate.owner.trim() : ''
-  const repo = typeof candidate.repo === 'string' ? candidate.repo.trim() : ''
-  if (!owner || !repo) {
-    return undefined
-  }
-  // Why: an `upstream` remote may live on a different server than `origin`, so
-  // dropping the host forced consumers to re-infer it from origin and could bind
-  // a GHES parent to a same-named github.com repo. Absent host stays absent so
-  // records written before this survive unchanged.
-  const host = typeof candidate.host === 'string' ? candidate.host.trim() : ''
-  return host ? { owner, repo, host } : { owner, repo }
-}
+/** What the store takes: a client's update plus the fields only this host sets. */
+export type StoredRepoUpdate = Omit<RepoUpdate, keyof HookSettingsChange> &
+  Partial<
+    Pick<
+      Repo,
+      | 'gitRemoteIdentity'
+      | 'folderUpgradeGitRootPath'
+      | 'keepFolderKind'
+      | 'executionHostId'
+      | 'forgottenWorktreePaths'
+      | 'projectHostSetupMethod'
+      | 'linkedFolderProjectId'
+    >
+  >
 
 export function sanitizeGitRemoteIdentity(value: unknown): GitRemoteIdentity | null | undefined {
-  // Why: `null` is a resolved "no usable remote" marker; dropping it would make
-  // a settled repo indistinguishable from one whose identity probe is pending.
+  // Null means resolved with no usable remote; absence means identity probing is pending.
   if (value === null) {
     return null
   }
   if (!value || typeof value !== 'object') {
     return undefined
   }
-  const candidate = value as {
+  const candidate: {
     canonicalKey?: unknown
     remoteName?: unknown
     remoteUrl?: unknown
-  }
+    webOrigin?: unknown
+  } = value
   const canonicalKey =
     typeof candidate.canonicalKey === 'string' ? candidate.canonicalKey.trim() : ''
   const remoteName = typeof candidate.remoteName === 'string' ? candidate.remoteName.trim() : ''
   const remoteUrl = typeof candidate.remoteUrl === 'string' ? candidate.remoteUrl.trim() : ''
+  const webOrigin =
+    typeof candidate.webOrigin === 'string' && /^https?:\/\/[^/\\@?#\s]+$/.test(candidate.webOrigin)
+      ? candidate.webOrigin
+      : undefined
   return canonicalKey && remoteName && remoteUrl
-    ? { canonicalKey, remoteName, remoteUrl }
+    ? { canonicalKey, remoteName, remoteUrl, ...(webOrigin ? { webOrigin } : {}) }
     : undefined
 }
 
@@ -64,112 +60,20 @@ export function sanitizeRepoProjectHostSetupMethod(
 }
 
 export function sanitizeForkSyncMode(value: unknown): Repo['forkSyncMode'] | undefined {
-  return value === 'ask' || value === 'safe-auto' || value === 'off' ? value : undefined
+  return FORK_SYNC_MODES.find((mode) => mode === value)
 }
 
-export function sanitizeRepoUpdatesForPersistence<
-  T extends Partial<
-    Pick<
-      Repo,
-      | 'badgeColor'
-      | 'repoIcon'
-      | 'upstream'
-      | 'gitRemoteIdentity'
-      | 'worktreeBasePath'
-      | 'projectHostSetupMethod'
-      | 'forkSyncMode'
-      | 'customWorktreeVisibilitySources'
-      | 'worktreeVisibilitySourcePreferences'
-    >
-  > & {
-    ghAccount?: GhAccountBinding | null
-  }
->(updates: T): T {
-  const sanitized = { ...updates }
-  if ('badgeColor' in sanitized) {
-    const badgeColor = normalizeRepoBadgeColor(sanitized.badgeColor)
-    if (!badgeColor) {
-      delete sanitized.badgeColor
-    } else {
-      sanitized.badgeColor = badgeColor
-    }
-  }
-  if ('repoIcon' in sanitized) {
-    const repoIcon = sanitizeRepoIcon(sanitized.repoIcon)
-    if (repoIcon === undefined) {
-      delete sanitized.repoIcon
-    } else {
-      sanitized.repoIcon = repoIcon
-    }
-  }
-  // Why: `null` is a valid "not a fork" / "no usable remote" marker; only drop malformed shapes.
-  if ('upstream' in sanitized) {
-    const upstream = sanitizeRepoUpstream(sanitized.upstream)
-    if (upstream === undefined) {
-      delete sanitized.upstream
-    } else {
-      sanitized.upstream = upstream
-    }
-  }
-  if ('gitRemoteIdentity' in sanitized) {
-    const gitRemoteIdentity = sanitizeGitRemoteIdentity(sanitized.gitRemoteIdentity)
-    if (gitRemoteIdentity === undefined) {
-      delete sanitized.gitRemoteIdentity
-    } else {
-      sanitized.gitRemoteIdentity = gitRemoteIdentity
-    }
-  }
-  if ('worktreeBasePath' in sanitized && sanitized.worktreeBasePath !== undefined) {
-    if (typeof sanitized.worktreeBasePath === 'string') {
-      sanitized.worktreeBasePath = sanitized.worktreeBasePath.trim() || undefined
-    } else {
-      delete sanitized.worktreeBasePath
-    }
-  }
-  if ('projectHostSetupMethod' in sanitized) {
-    const setupMethod = sanitizeRepoProjectHostSetupMethod(sanitized.projectHostSetupMethod)
-    if (setupMethod === undefined) {
-      delete sanitized.projectHostSetupMethod
-    } else {
-      sanitized.projectHostSetupMethod = setupMethod
-    }
-  }
-  if ('forkSyncMode' in sanitized) {
-    const forkSyncMode = sanitizeForkSyncMode(sanitized.forkSyncMode)
-    if (forkSyncMode === undefined) {
-      delete sanitized.forkSyncMode
-    } else {
-      sanitized.forkSyncMode = forkSyncMode
-    }
-  }
-  // Why: `null` is the clear sentinel for updateRepo; only malformed shapes are dropped.
-  if ('ghAccount' in sanitized && sanitized.ghAccount != null) {
-    const ghAccount = normalizeGhAccountBinding(sanitized.ghAccount)
-    if (!ghAccount) {
-      delete sanitized.ghAccount
-    } else {
-      sanitized.ghAccount = ghAccount
-    }
-  }
-  if ('customWorktreeVisibilitySources' in sanitized) {
-    const sources = normalizeCustomWorktreeVisibilitySources(
-      sanitized.customWorktreeVisibilitySources
-    )
-    if (!sources) {
-      delete sanitized.customWorktreeVisibilitySources
-    } else {
-      sanitized.customWorktreeVisibilitySources = sources
-    }
-  }
-  if ('worktreeVisibilitySourcePreferences' in sanitized) {
-    const preferences = normalizeWorktreeVisibilitySourcePreferences(
-      sanitized.worktreeVisibilitySourcePreferences
-    )
-    if (!preferences) {
-      delete sanitized.worktreeVisibilitySourcePreferences
-    } else {
-      sanitized.worktreeVisibilitySourcePreferences = preferences
-    }
-  }
-  return sanitized
+/** A raw ~ resolves inside the repo (#34944); an SSH row keeps it for that host's home. */
+export function expandWorktreeBasePathHome(
+  repo: Pick<Repo, 'connectionId' | 'executionHostId' | 'worktreeBasePath'>
+): string | undefined {
+  return typeof repo.worktreeBasePath === 'string' && getRepoSshConnectionId(repo) === null
+    ? expandLeadingHomePath(repo.worktreeBasePath, homedir())
+    : repo.worktreeBasePath
+}
+
+export const STORED_REPO_UPDATE_CHECKS = {
+  ...REPO_UPDATE_CHECKS,
+  gitRemoteIdentity: dropUnless(sanitizeGitRemoteIdentity),
+  projectHostSetupMethod: dropUnless(sanitizeRepoProjectHostSetupMethod)
 }

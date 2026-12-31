@@ -1,150 +1,161 @@
-import type { ComposerModel } from './composer-model'
-
-type ComposerAsyncStateInput = Pick<
-  ComposerModel,
-  | 'agentPrompt'
-  | 'connectionId'
-  | 'decisions'
-  | 'draftLinkedWorkItemSeed'
-  | 'enableIssueAutomation'
-  | 'initialGitHubWorkItem'
-  | 'initialLinkedWorkItemSeed'
-  | 'initialName'
-  | 'initialRepoId'
-  | 'name'
-  | 'newWorkspaceDraft'
-  | 'note'
-  | 'persistDraft'
-  | 'selectedRepo'
-  | 'selectedRepoConnectionId'
-  | 'selectedRepoHookContextKey'
-  | 'selectedRepoIsGit'
-  | 'setName'
->
-
-import { useState, useRef, useEffect } from 'react'
-import type { OrcaHooks, SetupAgentStartupPolicy } from '../../../../shared/orca-yaml-hook-types'
-import type { IssueCommandReadResult } from '@/runtime/runtime-hooks-client'
-import type { WorkspaceCreateErrorDisplay } from '@/lib/workspace-create-error-format'
-import type { GitHubWorkItem } from '../../../../shared/github/work-item-types'
-import { CONTEXTUAL_TOUR_ENABLE_AUTO_WORKSPACE_NAME_EVENT } from '@/components/contextual-tours/contextual-tour-composer-events'
-import type { GitHubRepositoryIdentity } from '../../../../shared/github/pull-request-types'
-import { getRepoSetupAgentStartupPolicy } from './setup-policy-decisions'
+import type { ComposerGroups } from './composer-groups'
+import { useState, useRef, useEffect, useCallback } from 'react'
+import { toast } from 'sonner'
+import { translate } from '@/i18n/i18n'
+import { useAppStore } from '@/store'
+import { currentStartPage, findStartPage } from '@/store/slices/ui/start-page-state'
+import { getSelectedNewWorkspaceProjectOptionId } from '@/lib/workspace/creation/new-workspace-project-options'
+import type { WorkspaceCreateErrorDisplay } from '@/lib/workspace/creation/workspace-create-error-format'
+import { CONTEXTUAL_TOUR_ENABLE_AUTO_WORKSPACE_NAME_EVENT } from '@/lib/contextual-tours/contextual-tour-composer-events'
+import { useLatestHandler } from '@/lib/use-latest-handler'
+import { useAppStateViewActive } from '@/store/retained-views/app-state-view'
+import {
+  getRepoExecutionHostId,
+  getRepoSshConnectionId
+} from '#shared/execution-host/execution-host'
+import { getJiraIssueKeyCasingSeedOptions } from '@/lib/work-items/jira/jira-issue-key-casing'
 import type {
   SmartGitHubPrStartPointSelection,
   SmartSourceSelection
-} from './source-selection-decisions'
+} from './linked-work-items/source-selection-decisions'
+import {
+  getInitialAutoManagedWorkspaceName,
+  getInitialGitHubPrStartPointSelection
+} from './composer-decisions'
 
-export function useComposerAsyncState(input: ComposerAsyncStateInput) {
+export function useComposerAsyncState(
+  groups: Pick<
+    ComposerGroups,
+    'composerTargetStore' | 'initialTargetState' | 'runtimeTargetSelection' | 'sourceContextState'
+  >
+) {
   const {
-    agentPrompt,
-    connectionId,
-    decisions,
-    draftLinkedWorkItemSeed,
-    enableIssueAutomation,
+    draftScopeKey,
+    initialChoices,
     initialGitHubWorkItem,
-    initialLinkedWorkItemSeed,
     initialName,
+    initialNote,
+    initialNoteIsAuto,
     initialRepoId,
-    name,
-    newWorkspaceDraft,
-    note,
-    persistDraft,
+    isInFront,
+    isSubmissionCancelled
+  } = groups.composerTargetStore
+  const { selectedProjectGroup } = groups.initialTargetState
+  const {
+    projectOptions,
+    repoId,
+    selectedProjectHostSetupId,
+    selectedProjectId,
     selectedRepo,
-    selectedRepoConnectionId,
-    selectedRepoHookContextKey,
-    selectedRepoIsGit,
-    setName
-  } = input
-  const { getInitialAutoManagedWorkspaceName, getInitialGitHubPrStartPointSelection } = decisions
-
-  const [yamlHooks, setYamlHooks] = useState<OrcaHooks | null>(null)
-
-  const [checkedHooksContextKey, setCheckedHooksContextKey] = useState<string | null>(null)
-
-  const [loadedIssueCommand, setLoadedIssueCommand] = useState<{
-    contextKey: string
-    result: IssueCommandReadResult
-  } | null>(null)
-
-  const currentIssueCommand =
-    loadedIssueCommand?.contextKey === selectedRepoHookContextKey ? loadedIssueCommand.result : null
-
-  const issueCommandTemplate = currentIssueCommand?.effectiveContent ?? ''
-
-  const hasLoadedIssueCommand =
-    !selectedRepoIsGit || !enableIssueAutomation || currentIssueCommand !== null
-
-  const [setupDecision, setSetupDecision] = useState<'run' | 'skip' | null>(null)
-
-  const [setupAgentStartupPolicy, setSetupAgentStartupPolicy] = useState<SetupAgentStartupPolicy>(
-    () => getRepoSetupAgentStartupPolicy(selectedRepo)
-  )
-
-  const setupAgentStartupPolicyRef = useRef(setupAgentStartupPolicy)
-
-  useEffect(() => {
-    setupAgentStartupPolicyRef.current = setupAgentStartupPolicy
-  }, [setupAgentStartupPolicy])
-
-  const setupAgentStartupPolicySaveRef = useRef<{
-    repoId: string
-    policy: SetupAgentStartupPolicy
-    promise: Promise<boolean>
-  } | null>(null)
-
-  const setupAgentStartupPolicyDraftRef = useRef<{
-    repoId: string
-    policy: SetupAgentStartupPolicy
-  } | null>(null)
+    selectedRepoExecutionHostId
+  } = groups.runtimeTargetSelection
+  const { initialLinkedWorkItemSeed, name, note, setName, setNote } = groups.sourceContextState
 
   const [creating, setCreating] = useState(false)
 
   const [createError, setCreateError] = useState<WorkspaceCreateErrorDisplay | null>(null)
 
-  // Why: when checked, a successful create keeps the modal open and resets identity fields so the user can queue another worktree.
   const [createMultiple, setCreateMultiple] = useState(false)
 
-  const [advancedOpen, setAdvancedOpen] = useState(
-    persistDraft ? Boolean((newWorkspaceDraft?.note ?? '').trim()) : false
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+
+  // A pending request (non-zero) opens Advanced and brings the Run/Skip choice into view once; the
+  // choice clears it after revealing so a later remount (project switch) cannot replay it.
+  const [setupChoiceRevealRequest, setSetupChoiceRevealRequest] = useState(0)
+  const target = JSON.stringify(
+    selectedProjectGroup
+      ? ['group', getRepoExecutionHostId(selectedProjectGroup), selectedProjectGroup.id]
+      : [
+          'repo',
+          selectedRepoExecutionHostId,
+          selectedRepo && getRepoSshConnectionId(selectedRepo),
+          repoId
+        ]
   )
+  const readSelectedTarget = useLatestHandler(() => target)
+  const targetOptionId = getSelectedNewWorkspaceProjectOptionId(
+    projectOptions,
+    selectedProjectId,
+    selectedProjectHostSetupId,
+    selectedRepoExecutionHostId
+  )
+  const targetName =
+    projectOptions.find(({ id }) => id === targetOptionId)?.displayName ?? selectedRepo?.displayName
+  // Create can ask late: a hidden page waits until it shows, and another target drops the question.
+  const isShown = useAppStateViewActive()
+  const [revealTarget, setRevealTarget] = useState<string | null>(null)
+  const [hasStoppedForSetup, setHasStoppedForSetup] = useState(false)
+  if (revealTarget !== null && isShown) {
+    setRevealTarget(null)
+    if (revealTarget === target) {
+      setAdvancedOpen(true)
+      setSetupChoiceRevealRequest(setupChoiceRevealRequest + 1)
+    }
+  }
+  /** Create stops here for want of a Run/Skip choice; a form that can't show it says so, unless something else does. */
+  const stopForSetupChoice = useCallback(
+    (isHandedOff = false): void => {
+      setRevealTarget(target)
+      setHasStoppedForSetup(true)
+      if (isHandedOff || isSubmissionCancelled()) {
+        return
+      }
+      if (isInFront?.() !== false) {
+        if (readSelectedTarget() !== target) {
+          toast.message(
+            translate(
+              'auto.lib.composerCreateHandoff.needsSetupChoice',
+              'No workspace was made for {{project}}. Pick it again and choose whether to run its setup.',
+              { project: targetName }
+            )
+          )
+        }
+        return
+      }
+      const page = draftScopeKey && findStartPage(useAppStore.getState().startPages, draftScopeKey)
+      // A group's written draft gets its own notice, with Reopen.
+      if (!selectedProjectGroup || !page || currentStartPage(page).draft.text === '') {
+        toast.message(
+          translate(
+            'auto.lib.composerCreateHandoff.needsInput',
+            'Worktree was not created because it needs more input.'
+          )
+        )
+      }
+    },
+    [
+      draftScopeKey,
+      isInFront,
+      isSubmissionCancelled,
+      readSelectedTarget,
+      selectedProjectGroup,
+      target,
+      targetName
+    ]
+  )
+  const clearSetupChoiceReveal = useCallback(() => setSetupChoiceRevealRequest(0), [])
 
-  const [sparseEnabled, setSparseEnabled] = useState(false)
-
-  const [sparseDirectories, setSparseDirectories] = useState('')
-
-  const [sparseSelectedPresetId, setSparseSelectedPresetId] = useState<string | null>(null)
-
-  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false)
-
-  const [linkQuery, setLinkQuery] = useState('')
-
-  const [linkDebouncedQuery, setLinkDebouncedQuery] = useState('')
-
-  const [linkItems, setLinkItems] = useState<GitHubWorkItem[]>([])
-
-  const [linkItemsLoading, setLinkItemsLoading] = useState(false)
-
-  const [linkDirectItem, setLinkDirectItem] = useState<GitHubWorkItem | null>(null)
-
-  const [linkDirectLoading, setLinkDirectLoading] = useState(false)
-
-  const lastAutoNameRef = useRef<string>(undefined!)
-  lastAutoNameRef.current ??= getInitialAutoManagedWorkspaceName({
-    draftName: persistDraft ? newWorkspaceDraft?.name : null,
-    draftLinkedWorkItem: persistDraft ? draftLinkedWorkItemSeed : null,
-    initialName,
-    initialLinkedWorkItem: initialLinkedWorkItemSeed
-  })
+  const [initialAutoName] = useState(() =>
+    initialChoices
+      ? initialChoices.autoName
+        ? initialName
+        : ''
+      : getInitialAutoManagedWorkspaceName({
+          initialName,
+          initialLinkedWorkItem: initialLinkedWorkItemSeed,
+          ...getJiraIssueKeyCasingSeedOptions()
+        })
+  )
+  const lastAutoNameRef = useRef<string>(initialAutoName)
 
   const nameRef = useRef<string>(name)
 
-  const branchAutoNameRef = useRef<string>('')
+  const branchAutoNameRef = useRef<string>(initialChoices?.branchAutoName ?? '')
 
-  // Why: the note we auto-prefilled from a Start-from PR pick, so a later PR change can replace it without clobbering user-typed text.
-  const lastAutoNoteRef = useRef<string>('')
+  // Track auto-prefilled PR notes separately so source changes never overwrite user text.
+  const lastAutoNoteRef = useRef<string>(initialNoteIsAuto ? initialNote : '')
 
-  // Why: let handleBaseBranchPrSelect read the latest note without adding it to deps (would rebuild the callback on every keystroke).
+  // Read the latest note without rebuilding PR-selection callbacks on every keystroke.
   const noteRef = useRef<string>(note)
 
   useEffect(() => {
@@ -152,9 +163,17 @@ export function useComposerAsyncState(input: ComposerAsyncStateInput) {
     noteRef.current = note
   }, [name, note])
 
-  // Why: PR checkout refs resolve async, so submit can still see the linked PR as a checkout source if Create fires before the resolver settles.
-  // Why useState and not `useRef(expr)`: the seed legitimately resolves to null, so a nullish
-  // guard would keep re-running it; useState's initializer runs once without writing in render.
+  /** The refs keep the old text, so a source picked in the same tick can still replace it. */
+  const clearAutoFilledText = useCallback((): void => {
+    if (nameRef.current === lastAutoNameRef.current) {
+      setName('')
+    }
+    if (noteRef.current === lastAutoNoteRef.current) {
+      setNote('')
+    }
+  }, [setName, setNote])
+
+  // Retain PR checkout intent while async refs resolve; lazy state accepts null without repeatedly seeding during render.
   const [initialSmartGitHubPrStartPointSelection] =
     useState<SmartGitHubPrStartPointSelection | null>(() =>
       getInitialGitHubPrStartPointSelection({
@@ -187,49 +206,9 @@ export function useComposerAsyncState(input: ComposerAsyncStateInput) {
 
   const composerRef = useRef<HTMLDivElement | null>(null)
 
-  const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null)
-
-  const promptCaretFrameRef = useRef<number | null>(null)
-
   const nameInputRef = useRef<HTMLInputElement | null>(null)
 
-  // Why: mirror agentPrompt into a ref so the once-mounted file-drop listener reads it fresh without re-subscribing, which would reorder composerDropStack.
-  const agentPromptRef = useRef(agentPrompt)
-
-  const connectionIdRef = useRef(connectionId)
-
-  const selectedRepoConnectionIdRef = useRef(selectedRepoConnectionId)
-
-  // Why: compare the full host-aware identity before linking a pasted PR URL to this repo.
-  const [selectedRepoSlug, setSelectedRepoSlug] = useState<GitHubRepositoryIdentity | null>(null)
-
-  const selectedRepoPath = selectedRepo?.path
-
-  const selectedRepoPathRef = useRef<string | undefined>(selectedRepoPath)
-
-  useEffect(() => {
-    agentPromptRef.current = agentPrompt
-    connectionIdRef.current = connectionId
-    selectedRepoConnectionIdRef.current = selectedRepoConnectionId
-    selectedRepoPathRef.current = selectedRepoPath
-  }, [agentPrompt, connectionId, selectedRepoConnectionId, selectedRepoPath])
-
   return {
-    yamlHooks,
-    setYamlHooks,
-    checkedHooksContextKey,
-    setCheckedHooksContextKey,
-    loadedIssueCommand,
-    setLoadedIssueCommand,
-    issueCommandTemplate,
-    hasLoadedIssueCommand,
-    setupDecision,
-    setSetupDecision,
-    setupAgentStartupPolicy,
-    setSetupAgentStartupPolicy,
-    setupAgentStartupPolicyRef,
-    setupAgentStartupPolicySaveRef,
-    setupAgentStartupPolicyDraftRef,
     creating,
     setCreating,
     createError,
@@ -238,42 +217,17 @@ export function useComposerAsyncState(input: ComposerAsyncStateInput) {
     setCreateMultiple,
     advancedOpen,
     setAdvancedOpen,
-    sparseEnabled,
-    setSparseEnabled,
-    sparseDirectories,
-    setSparseDirectories,
-    sparseSelectedPresetId,
-    setSparseSelectedPresetId,
-    linkPopoverOpen,
-    setLinkPopoverOpen,
-    linkQuery,
-    setLinkQuery,
-    linkDebouncedQuery,
-    setLinkDebouncedQuery,
-    linkItems,
-    setLinkItems,
-    linkItemsLoading,
-    setLinkItemsLoading,
-    linkDirectItem,
-    setLinkDirectItem,
-    linkDirectLoading,
-    setLinkDirectLoading,
+    setupChoiceRevealRequest,
+    stopForSetupChoice,
+    hasStoppedForSetup,
+    clearSetupChoiceReveal,
+    clearAutoFilledText,
     lastAutoNameRef,
-    nameRef,
     branchAutoNameRef,
     lastAutoNoteRef,
     noteRef,
     smartSourceSelectionRef,
     composerRef,
-    promptTextareaRef,
-    promptCaretFrameRef,
-    nameInputRef,
-    agentPromptRef,
-    connectionIdRef,
-    selectedRepoConnectionIdRef,
-    selectedRepoSlug,
-    setSelectedRepoSlug,
-    selectedRepoPath,
-    selectedRepoPathRef
+    nameInputRef
   }
 }

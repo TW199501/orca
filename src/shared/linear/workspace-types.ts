@@ -1,4 +1,4 @@
-import type { SecretAtRestProtection } from '../secret-at-rest-protection'
+import type { SecretAtRestProtection } from '../secure-storage/secret-at-rest-protection'
 export type LinearViewer = {
   displayName: string
   email: string | null
@@ -12,10 +12,11 @@ export type LinearWorkspace = LinearViewer & {
   organizationId: string
   isLegacy?: true
   credentialRevision?: number
+  /** In a status answer only: why this workspace's saved credential cannot be used. */
+  credentialError?: string
 }
 
 export type LinearWorkspaceSelection = (string & {}) | 'all'
-export type LinearWorkspaceSelector = LinearWorkspaceSelection | undefined
 export type LinearConcreteWorkspaceId = string
 
 export type LinearWorkspaceError = {
@@ -37,19 +38,13 @@ export type LinearConnectionStatus = {
   workspaces?: LinearWorkspace[]
   activeWorkspaceId?: string | null
   selectedWorkspaceId?: LinearWorkspaceSelection | null
-  // Set when a stored token file exists but could not be decrypted, so the
-  // UI can explain reads failing while the connection still looks saved.
+  // Why the saved credential cannot be used: undecryptable, or refused by Linear.
   credentialError?: string
-  // 'plaintext' when any stored token is unsealed, so Settings can warn. Optional:
-  // an older remote host omits it, and absent must read as "unknown", not "sealed".
+  // Plaintext means some tokens are unsealed; absent from older hosts means unknown, never sealed.
   credentialProtection?: SecretAtRestProtection | null
 }
 
-/**
- * Stable dependency key for Linear reads: only the fields that change what a read returns.
- * Not interchangeable with the store's `linearStatusScopeSignature`, which hashes full
- * viewer and workspace metadata for cache invalidation and so churns on read-irrelevant edits.
- */
+/** Key only fields changing Linear read results; full linearStatusScopeSignature also hashes viewer/workspace metadata and churns on irrelevant edits. */
 export function linearWorkspaceScopeSignature(
   status: Pick<
     LinearConnectionStatus,
@@ -85,6 +80,8 @@ export type LinearWorkflowState = {
   type: string
   color: string
   position: number
+  /** The status Linear gives a team's new issues; an older paired host does not say. */
+  isDefault?: boolean
 }
 
 export type LinearLabel = {

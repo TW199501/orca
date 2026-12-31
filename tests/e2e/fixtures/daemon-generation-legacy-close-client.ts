@@ -1,11 +1,12 @@
 import { readFileSync } from 'node:fs'
 import process from 'node:process'
-import type { Store } from '../../../src/main/persistence'
+import type { Store } from '../../../src/main/persistence/loading-store/store'
 import { OrcaRuntimeService } from '../../../src/main/runtime/orca-runtime'
+import { quietRuntimeNotifier } from '../../../src/main/runtime/client/events/runtime-notifier.test-fixture'
 import { RpcDispatcher } from '../../../src/main/runtime/rpc/dispatcher'
-import { SESSION_TAB_METHODS } from '../../../src/main/runtime/rpc/methods/session-tabs'
-import { SESSION_TAB_CLOSE_INTENT_RUNTIME_CAPABILITY } from '../../../src/shared/protocol-version'
-import type { RuntimeMobileSessionTabsSnapshot } from '../../../src/shared/runtime-types'
+import { SESSION_TAB_METHODS } from '../../../src/main/runtime/rpc/methods/session-tabs/session-tabs'
+import { SESSION_TAB_CLOSE_INTENT_RUNTIME_CAPABILITY } from '#shared/remote-runtime/protocol/session-tabs-runtime-capabilities'
+import type { RuntimeMobileSessionTabsSnapshot } from '#shared/remote-runtime/session-graph/runtime-session-contracts'
 import { createDesktopDiscoveredDaemonRouter } from './daemon-generation-desktop-discovery'
 import { createDaemonGenerationProfileStore } from './daemon-generation-profile-store'
 
@@ -156,76 +157,78 @@ async function main(): Promise<void> {
     const runtime = new OrcaRuntimeService(store)
     const calls: Record<string, unknown>[] = []
     const sessionByTabId = new Map(config.sessions.map((session) => [session.tabId, session]))
-    runtime.setPtyController({
+    runtime.parts.ptyHost.setPtyController({
       write: (ptyId, data) => {
         router.write(ptyId, data)
         return true
       },
       kill: () => false,
-      listProcesses: (options) => router.listProcesses(options),
+      listProcesses: (_hostId, options) => router.listProcesses(options),
       hasPty: (ptyId) => router.hasPty(ptyId),
       getForegroundProcess: (ptyId) => router.getForegroundProcess(ptyId)
     })
-    runtime.setNotifier({
-      closeTerminal: () => {
-        throw new Error('Legacy close fixture unexpectedly used the pane-close fallback')
-      },
-      closeTerminalTab: async (tabId: string) => {
-        const session = sessionByTabId.get(tabId)
-        if (!session) {
-          throw new Error(`Legacy close fixture received unknown tab ${tabId}`)
+    runtime.parts.window.setNotifier(
+      quietRuntimeNotifier({
+        closeTerminal: () => {
+          throw new Error('Legacy close fixture unexpectedly used the pane-close fallback')
+        },
+        closeTerminalTab: async (tabId: string) => {
+          const session = sessionByTabId.get(tabId)
+          if (!session) {
+            throw new Error(`Legacy close fixture received unknown tab ${tabId}`)
+          }
+          calls.push({
+            callSite: 'RuntimeNotifier.closeTerminalTab -> DaemonPtyRouter.shutdown',
+            immediate: true,
+            tabId,
+            worktreeId: session.worktreeId,
+            sessionId: session.sessionId
+          })
+          await router.shutdown(session.sessionId, { immediate: true })
         }
-        calls.push({
-          callSite: 'RuntimeNotifier.closeTerminalTab -> DaemonPtyRouter.shutdown',
-          immediate: true,
-          tabId,
-          worktreeId: session.worktreeId,
-          sessionId: session.sessionId
-        })
-        await router.shutdown(session.sessionId, { immediate: true })
-      }
-    } as never)
-    runtime.attachWindow(1)
+      })
+    )
+    runtime.parts.graph.attachWindow(1)
 
-    const snapshots: RuntimeMobileSessionTabsSnapshot[] = config.sessions.map((session, index) => {
+    const viewers = config.sessions.map((session, index) => {
       const leafId = `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`
-      return {
+      const tab = {
+        type: 'terminal' as const,
+        id: `${session.tabId}::${leafId}`,
+        parentTabId: session.tabId,
+        leafId,
+        ptyId: session.sessionId,
+        title: session.tabId,
+        isActive: true
+      }
+      const snapshot: RuntimeMobileSessionTabsSnapshot = {
         worktree: session.worktreeId,
         publicationEpoch: `legacy-viewer-${index + 1}`,
         snapshotVersion: 1,
         activeGroupId: null,
-        activeTabId: `${session.tabId}::${leafId}`,
+        activeTabId: tab.id,
         activeTabType: 'terminal',
-        tabs: [
-          {
-            type: 'terminal',
-            id: `${session.tabId}::${leafId}`,
-            parentTabId: session.tabId,
-            leafId,
-            ptyId: session.sessionId,
-            title: session.tabId,
-            isActive: true
-          }
-        ]
+        tabs: [tab]
       }
+      return { session, tab, snapshot }
     })
-    runtime.syncWindowGraph(1, {
-      tabs: snapshots.map((snapshot) => ({
-        tabId: snapshot.tabs[0]!.parentTabId,
-        worktreeId: snapshot.worktree,
-        title: snapshot.tabs[0]!.title,
-        activeLeafId: snapshot.tabs[0]!.leafId,
+    runtime.parts.graph.syncWindowGraph(1, {
+      tabs: viewers.map(({ session, tab }) => ({
+        tabId: tab.parentTabId,
+        worktreeId: session.worktreeId,
+        title: tab.title,
+        activeLeafId: tab.leafId,
         layout: null
       })),
-      leaves: snapshots.map((snapshot, index) => ({
-        tabId: snapshot.tabs[0]!.parentTabId,
-        worktreeId: snapshot.worktree,
-        leafId: snapshot.tabs[0]!.leafId,
+      leaves: viewers.map(({ session, tab }, index) => ({
+        tabId: tab.parentTabId,
+        worktreeId: session.worktreeId,
+        leafId: tab.leafId,
         paneRuntimeId: index + 1,
-        ptyId: config.sessions[index]!.sessionId,
-        paneTitle: snapshot.tabs[0]!.title
+        ptyId: session.sessionId,
+        paneTitle: tab.title
       })),
-      mobileSessionTabs: snapshots
+      mobileSessionTabs: viewers.map(({ snapshot }) => snapshot)
     })
 
     const dispatcher = new RpcDispatcher({ runtime, methods: SESSION_TAB_METHODS })

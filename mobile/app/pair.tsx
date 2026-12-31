@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ActivityIndicator, Linking, Pressable, StyleSheet, Text, View } from 'react-native'
+import { ActivityIndicator, Linking, Text, View } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
-import { colors, radii, spacing, typography } from '../src/theme/mobile-theme'
-import { extractPairingCodeFromUrl } from '../src/transport/pairing'
+import { SheetPrimaryButton } from '../src/components/sheets/SheetPrimaryButton'
+import { spacing, typography } from '../src/theme/mobile-theme'
+import { themedStyleSheet, useThemedStyles } from '../src/theme/themed-styles'
+import { useMobileColors } from '../src/theme/use-mobile-color-scheme'
+import { useMobileTranslation } from '../src/i18n/use-mobile-translation'
+import { extractPairingCodeFromUrl } from '../src/pairing/pairing'
 
 export default function PairRedirectScreen() {
+  const colors = useMobileColors()
+  const styles = useThemedStyles(stylesSheet)
+  const t = useMobileTranslation()
   const router = useRouter()
   const params = useLocalSearchParams<{ code?: string }>()
   const [missingCode, setMissingCode] = useState(false)
@@ -45,10 +52,12 @@ export default function PairRedirectScreen() {
     <View style={styles.container}>
       {missingCode ? (
         <>
-          <Text style={styles.errorText}>Missing pairing code</Text>
-          <Pressable style={styles.primaryButton} onPress={goHome}>
-            <Text style={styles.primaryButtonText}>Back to home</Text>
-          </Pressable>
+          <Text style={styles.errorText}>{t('app.pair.missingCode', 'Missing pairing code')}</Text>
+          <SheetPrimaryButton
+            wraps
+            label={t('app.pair.backToHome', 'Back to home')}
+            onPress={goHome}
+          />
         </>
       ) : (
         <ActivityIndicator size="large" color={colors.textSecondary} />
@@ -57,7 +66,7 @@ export default function PairRedirectScreen() {
   )
 }
 
-const styles = StyleSheet.create({
+const stylesSheet = themedStyleSheet((colors) => ({
   container: {
     flex: 1,
     alignItems: 'center',
@@ -71,17 +80,5 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     marginBottom: spacing.xl,
     textAlign: 'center'
-  },
-  primaryButton: {
-    alignItems: 'center',
-    backgroundColor: colors.textPrimary,
-    borderRadius: radii.button,
-    paddingHorizontal: spacing.xl,
-    paddingVertical: spacing.sm + 2
-  },
-  primaryButtonText: {
-    color: colors.bgBase,
-    fontSize: typography.bodySize,
-    fontWeight: '600'
   }
-})
+}))
